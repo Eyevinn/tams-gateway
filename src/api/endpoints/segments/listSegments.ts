@@ -252,7 +252,7 @@ const listSegments: FastifyPluginCallback = (fastify, _, next) => {
 
     const max = limit ?? DEFAULT_LIMIT;
     // Fetch one extra row to detect a following page without a second query.
-    // A window that no segment ends after cannot hold any, so skip the query.
+    // An empty window needs no query. See findWindowStart.
     // The live edge (newest segments, no window, no page) can come from memory,
     // but only while the changes feed is healthy: if it is not connected or has
     // fallen behind, bypass the live edge and read CouchDB so answers stay
