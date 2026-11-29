@@ -4,11 +4,11 @@ import { OverlapBounds } from './timerange';
 
 // Where the segments overlapping a timerange begin in a flow.
 //
-// `empty` means no segment of the flow can overlap the window (none ends after
-// its start, or the first that does starts after its end), so the main query can
-// be skipped. Otherwise `lowerTsStart` is the smallest ts_start that can belong
-// to an overlapping segment, or null when the window has no start (an open or
-// eternity start needs no lower bound).
+// `empty` means no segment of the flow can overlap the window (the window is
+// empty, no segment ends after its start, or the first that does starts after
+// its end), so the main query can be skipped. Otherwise `lowerTsStart` is the
+// smallest ts_start that can belong to an overlapping segment, or null when the
+// window has no start (an open or eternity start needs no lower bound).
 export type WindowStart =
   | { empty: true }
   | { empty: false; lowerTsStart: string | null };
@@ -34,6 +34,9 @@ export const findWindowStart = async (
   flowId: string,
   bounds: OverlapBounds
 ): Promise<WindowStart> => {
+  if (bounds.empty) {
+    return { empty: true };
+  }
   if (bounds.endAbove === null) {
     return { empty: false, lowerTsStart: null };
   }
