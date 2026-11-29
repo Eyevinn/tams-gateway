@@ -29,7 +29,12 @@ import reclaimUnreferencedObjects from './reclaimObjects';
 import reclaimSourceIfOrphaned from './reclaimSource';
 import notifyWebhooks from './notifyWebhooks';
 import withCouchRetry from '../../db/withCouchRetry';
-import { parseTimeRange, toKey, formatTimeRange } from './timerange';
+import {
+  parseTimeRange,
+  toKey,
+  formatTimeRange,
+  exclusiveEnd
+} from './timerange';
 
 // Segments deleted (and their objects reclaimed) per batch. A Mango find with
 // no explicit limit returns only CouchDB's default page, so the delete loops
@@ -38,7 +43,7 @@ const BATCH = 1000;
 
 // Build the segment selector for a delete request: always scoped to the flow,
 // narrowed by the request's timerange (containment: the segment must START at or
-// after the range start and its exclusive END at or before the range end) and,
+// after the range start and its exclusive END at or before the range's) and,
 // when set, the object_id filter.
 const buildSelector = (doc: DeletionRequestDoc): MangoSelector => {
   const selector: MangoSelector = { flow_id: doc.flow_id };
@@ -49,7 +54,9 @@ const buildSelector = (doc: DeletionRequestDoc): MangoSelector => {
     };
   }
   if (range.end !== null) {
-    selector.ts_end = { $lte: toKey(range.end) };
+    selector.ts_end = {
+      $lte: toKey(exclusiveEnd(range.end, range.endInclusive))
+    };
   }
   if (doc.object_id_filter) {
     selector.object_id = doc.object_id_filter;
