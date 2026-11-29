@@ -10,6 +10,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "dev": "tsx watch -r dotenv/config src/main.ts",
     "start": "tsx -r dotenv/config src/main.ts",
+    "migrate": "tsx -r dotenv/config src/migrate.ts",
     "interop": "tsx scripts/interop-coverage.ts",
     "interop:conformance": "scripts/interop-conformance.sh"
   },
