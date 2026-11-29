@@ -3,7 +3,7 @@ import { FastifyPluginCallback } from 'fastify';
 import Segment from '../../../db/schemas/segments/Segment';
 import { DBSegment } from '../../../db/schemas/segments/Segments';
 import { segmentsClient } from '../../../db/client';
-import { segmentKeys } from '../../utils/timerange';
+import { parseTimeRange, segmentKeys, toKey } from '../../utils/timerange';
 import withCouchRetry from '../../../db/withCouchRetry';
 import notifyWebhooks from '../../utils/notifyWebhooks';
 
@@ -113,13 +113,16 @@ const postSegments: FastifyPluginCallback = (fastify, _, next) => {
       const { get_urls: _getUrls, ...segment } = entry;
       try {
         const { tsStart, tsEnd } = segmentKeys(segment.timerange);
+        // The id uses the start as written, not the normalised ts_start, so
+        // ids stored before keys were normalised stay valid.
+        const idStart = toKey(parseTimeRange(segment.timerange).start!);
         prepared.push({
           object_id: segment.object_id,
           timerange: segment.timerange,
           segment,
           doc: {
             ...segment,
-            _id: `${id}:${tsStart}:${segment.object_id}`,
+            _id: `${id}:${idStart}:${segment.object_id}`,
             flow_id: id,
             ts_start: tsStart,
             ts_end: tsEnd

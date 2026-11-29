@@ -86,7 +86,16 @@ export const formatTimeRange = (range: TimeRange): string => {
   return `${open}${start}_${end}${close}`;
 };
 
-// Storage keys for a concrete segment timerange (both bounds required).
+// Timestamps are whole nanoseconds, so any range can be written half-open:
+// "(t" starts at t+1ns and "t]" ends before t+1ns.
+export const firstInstant = (start: bigint, inclusive: boolean): bigint =>
+  inclusive ? start : start + 1n;
+export const exclusiveEnd = (end: bigint, inclusive: boolean): bigint =>
+  inclusive ? end + 1n : end;
+
+// Storage keys for a concrete segment timerange (both bounds required),
+// normalised to half-open: ts_start is the first instant and ts_end is one past
+// the last, whatever the segment's brackets.
 export const segmentKeys = (
   timerange: string
 ): { tsStart: string; tsEnd: string } => {
@@ -94,25 +103,28 @@ export const segmentKeys = (
   if (range.start === null || range.end === null) {
     throw new Error(`Segment timerange "${timerange}" must be bounded`);
   }
-  return { tsStart: toKey(range.start), tsEnd: toKey(range.end) };
+  return {
+    tsStart: toKey(firstInstant(range.start, range.startInclusive)),
+    tsEnd: toKey(exclusiveEnd(range.end, range.endInclusive))
+  };
 };
 
 // Query-side overlap bounds for filtering segments against a requested range.
 //
 // Segments are stored as half-open ranges [ts_start, ts_end): ts_start is
 // inclusive (the first sample) and ts_end is exclusive (one past the last
-// sample). A stored segment overlaps a query range Q when:
+// sample), see segmentKeys. A stored segment overlaps a query range Q when:
 //
 //   (A) ts_start is at or before Q.end, AND
-//   (B) ts_end is strictly after Q.start.
+//   (B) ts_end is strictly after Q's first instant.
 //
 // The operator on side (A) depends on Q's END inclusivity, because the
 // boundary point ts_start == Q.end is shared only when Q.end is inclusive
 // (']' => $lte, ')' => $lt). Side (B) is always strict ($gt): ts_end is
-// exclusive, so a segment ending exactly at Q.start (ts_end == Q.start)
-// covers no point in Q regardless of whether Q.start is inclusive. This is
-// what makes an instant query "[t]" (start == end == t, both inclusive)
-// match a segment starting exactly at t: ts_start <= t AND ts_end > t.
+// exclusive, so a segment ending exactly at Q's first instant covers no point
+// in Q. For an exclusive start "(t" the first instant is t+1ns. This is what
+// makes an instant query "[t]" (start == end == t, both inclusive) match a
+// segment starting exactly at t: ts_start <= t AND ts_end > t.
 //
 // `startOp` constrains the segment's ts_start; `endOp` constrains ts_end.
 // A null bound means that side of the query is open (eternity) and imposes
@@ -122,14 +134,38 @@ export interface OverlapBounds {
   startOp: '$lt' | '$lte'; // operator for the ts_start constraint
   endAbove: string | null; // compare against segment ts_end
   endOp: '$gt'; // operator for the ts_end constraint (always strict)
+  empty: boolean; // the query covers no time, so nothing overlaps it
 }
 
+// AppNote 0008: a timerange is empty if it ends before it starts, or its start
+// and end are equal and either is exclusive.
+const isEmpty = (range: TimeRange): boolean =>
+  range.start !== null &&
+  range.end !== null &&
+  (range.end < range.start ||
+    (range.end === range.start &&
+      !(range.startInclusive && range.endInclusive)));
+
 export const overlapBounds = (timerange: string): OverlapBounds => {
+  // "()" is the empty timerange, which parseTimeRange does not accept.
+  if (timerange.trim() === '()') {
+    return {
+      startBelow: null,
+      startOp: '$lt',
+      endAbove: null,
+      endOp: '$gt',
+      empty: true
+    };
+  }
   const range = parseTimeRange(timerange);
   return {
     startBelow: range.end === null ? null : toKey(range.end),
     startOp: range.endInclusive ? '$lte' : '$lt',
-    endAbove: range.start === null ? null : toKey(range.start),
-    endOp: '$gt'
+    endAbove:
+      range.start === null
+        ? null
+        : toKey(firstInstant(range.start, range.startInclusive)),
+    endOp: '$gt',
+    empty: isEmpty(range)
   };
 };

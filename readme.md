@@ -246,10 +246,20 @@ logs a warning at startup when it runs with `NODE_ENV=production` and no
 | -------------------- | ------------------------------ |
 | `pnpm dev`           | Start in watch mode            |
 | `pnpm start`         | Start the server               |
+| `pnpm run migrate`   | Run one-off data migrations    |
 | `pnpm test`          | Run the test suite (Vitest)    |
 | `pnpm run lint`      | Lint with ESLint               |
 | `pnpm run pretty`    | Check formatting with Prettier |
 | `pnpm run typecheck` | Type-check with TypeScript     |
+
+### Upgrading
+
+After upgrading, run `pnpm run migrate` with the server's database environment.
+It applies pending data migrations; rerunning is safe.
+
+Migrations:
+
+- Segment keys: fixes timerange matching for segments with `(` or `]` bounds.
 
 ## Additional Resources
 
