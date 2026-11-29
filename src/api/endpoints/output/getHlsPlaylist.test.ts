@@ -209,6 +209,22 @@ describe('getHlsPlaylist', () => {
     await app.close();
   });
 
+  it('skips the window queries for an empty timerange', async () => {
+    flows.get.mockResolvedValue(MPEG_TS_FLOW);
+    segments.find.mockResolvedValueOnce({ docs: [SEG_DOCS[1]] }); // recency probe
+
+    const app = buildApp();
+    const res = await app.inject({
+      method: 'GET',
+      url: '/flows/flow-1/output.m3u8?type=vod&timerange=%5B1%3A0_1%3A0%29'
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body).not.toContain('.ts');
+    expect(segments.find).toHaveBeenCalledTimes(1);
+    await app.close();
+  });
+
   // A recent (≈ now) ts_end, so the flow reads as actively producing.
   const recentTsEnd = ns(Math.floor(Date.now() / 1000));
 

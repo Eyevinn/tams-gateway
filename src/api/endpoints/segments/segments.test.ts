@@ -763,6 +763,22 @@ describe('listSegments window lookup', () => {
     await app.close();
   });
 
+  it.each(['()', '[500:0_500:0)', '[510:0_500:0)'])(
+    'returns an empty list without any query for the empty timerange %s',
+    async (timerange) => {
+      const app = buildApp(listSegments);
+      const res = await app.inject({
+        method: 'GET',
+        url: `/flows/flow-1/segments?timerange=${timerange}`
+      });
+
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toEqual([]);
+      expect(findCalls()).toHaveLength(0);
+      await app.close();
+    }
+  );
+
   it('does no lookup without a timerange or when the timerange has no start', async () => {
     mockWindowFind();
     const app = buildApp(listSegments);

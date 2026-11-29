@@ -122,14 +122,35 @@ export interface OverlapBounds {
   startOp: '$lt' | '$lte'; // operator for the ts_start constraint
   endAbove: string | null; // compare against segment ts_end
   endOp: '$gt'; // operator for the ts_end constraint (always strict)
+  empty: boolean; // the query covers no time, so nothing overlaps it
 }
 
+// AppNote 0008: a timerange is empty if it ends before it starts, or its start
+// and end are equal and either is exclusive.
+const isEmpty = (range: TimeRange): boolean =>
+  range.start !== null &&
+  range.end !== null &&
+  (range.end < range.start ||
+    (range.end === range.start &&
+      !(range.startInclusive && range.endInclusive)));
+
 export const overlapBounds = (timerange: string): OverlapBounds => {
+  // "()" is the empty timerange, which parseTimeRange does not accept.
+  if (timerange.trim() === '()') {
+    return {
+      startBelow: null,
+      startOp: '$lt',
+      endAbove: null,
+      endOp: '$gt',
+      empty: true
+    };
+  }
   const range = parseTimeRange(timerange);
   return {
     startBelow: range.end === null ? null : toKey(range.end),
     startOp: range.endInclusive ? '$lte' : '$lt',
     endAbove: range.start === null ? null : toKey(range.start),
-    endOp: '$gt'
+    endOp: '$gt',
+    empty: isEmpty(range)
   };
 };
