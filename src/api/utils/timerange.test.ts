@@ -110,6 +110,19 @@ describe('segmentKeys', () => {
     });
   });
 
+  // Keys are the first instant and the exclusive end, so an inclusive end or an
+  // exclusive start is stored 1ns further on.
+  it('normalises the keys to a half-open range', () => {
+    expect(segmentKeys('(10:0_12:0]')).toEqual({
+      tsStart: toKey(10n * NS + 1n),
+      tsEnd: toKey(12n * NS + 1n)
+    });
+    expect(segmentKeys('[12:0]')).toEqual({
+      tsStart: toKey(12n * NS),
+      tsEnd: toKey(12n * NS + 1n)
+    });
+  });
+
   it('rejects an unbounded range', () => {
     expect(() => segmentKeys('[0:0_')).toThrow();
     expect(() => segmentKeys('_10:0)')).toThrow();
@@ -152,6 +165,10 @@ describe('overlapBounds', () => {
     // exclusive query starts alike.
     expect(overlapBounds('[5:0_15:0)').endOp).toBe('$gt');
     expect(overlapBounds('(5:0_15:0)').endOp).toBe('$gt');
+  });
+
+  it('compares ts_end with the first instant of an exclusive-start query', () => {
+    expect(overlapBounds('(5:0_15:0)').endAbove).toBe(toKey(5n * NS + 1n));
   });
 
   it('leaves the missing side null for open queries', () => {
