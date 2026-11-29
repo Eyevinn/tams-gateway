@@ -124,6 +124,25 @@ describe('postSegments', () => {
     await app.close();
   });
 
+  it('keeps the start as written in the id of an exclusive-start segment', async () => {
+    // Ids predate key normalisation, so they must not move with ts_start.
+    const id = 'flow-1:00000000010000000000:bucket/obj-1';
+    mockClient.fetchRevs.mockResolvedValue(allDocsResponse([id]));
+    mockClient.bulk.mockResolvedValue([{ id, rev: '1-new' }]);
+
+    const app = buildApp(postSegments);
+    await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/segments',
+      payload: { object_id: 'bucket/obj-1', timerange: '(10:0_12:0)' }
+    });
+
+    const [doc] = mockClient.bulk.mock.calls[0][0].docs;
+    expect(doc._id).toBe(id);
+    expect(doc.ts_start).toBe('00000000010000000001');
+    await app.close();
+  });
+
   it('reuses the revision when the segment already exists (re-post upserts)', async () => {
     const id = 'flow-1:00000000000000000000:bucket/obj-1';
     mockClient.fetchRevs.mockResolvedValue(
@@ -378,7 +397,8 @@ describe('listSegments', () => {
       $lt: '00000000015000000000',
       $gte: '00000000000000000000'
     });
-    expect(selector.ts_end).toEqual({ $gt: '00000000005000000000' });
+    // An exclusive start "(5:0" begins at 5:0 + 1ns.
+    expect(selector.ts_end).toEqual({ $gt: '00000000005000000001' });
     await app.close();
   });
 
