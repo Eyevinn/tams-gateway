@@ -58,6 +58,15 @@ interface PreparedSegment {
   timerange: string;
 }
 
+const byIdDocs = (
+  byId: Map<string, PreparedSegment>,
+  ids: string[]
+): SegmentDoc[] =>
+  ids.flatMap((docId) => {
+    const p = byId.get(docId);
+    return p ? [p.doc] : [];
+  });
+
 const registrationError = (
   object_id: string,
   timerange: string | undefined,
@@ -83,10 +92,11 @@ const registrationError = (
 // had been deleted: a plain GET returns 404 for a tombstone, so the insert ran
 // without the tombstone's _rev and conflicted. This handler instead:
 //   1. computes every doc once,
-//   2. fetches the current _rev for ALL ids in one _all_docs keys request
-//      (which returns the rev even for a DELETED/tombstoned id), so an upsert or
-//      a recreate-after-delete carries the right _rev and never 409s, and
-//   3. writes every doc in one _bulk_docs request.
+//   2. writes every doc in one _bulk_docs request with no _rev (a new segment
+//      has no stored doc, so this is the whole cost on the live path), and
+//   3. for the docs that come back 409 (a re-post, or a recreate after delete),
+//      fetches their current _rev in one _all_docs keys request (which returns
+//      the rev even for a DELETED/tombstoned id) and retries just those once.
 // Per-doc bulk errors are mapped back to failed_segments so a partial failure
 // degrades to 200 exactly as before.
 //
@@ -148,49 +158,67 @@ const postSegments: FastifyPluginCallback = (fastify, _, next) => {
         for (const p of prepared) {
           byId.set(p.doc._id, p);
         }
-        const ids = [...byId.keys()];
+        // Write every doc in one _bulk_docs request WITHOUT looking up revs
+        // first. A new segment never has a stored doc: the _id is deterministic
+        // but the object_id is a fresh uuid per /storage allocation, so the
+        // common live path is a single CouchDB round-trip.
+        const outcome = new Map<string, { error?: string; reason?: string }>();
+        const record = (
+          docs: Array<{ _id: string }>,
+          results: Array<{ error?: string; reason?: string }>
+        ) =>
+          results.forEach((result, index) => {
+            // bulk preserves the order of the docs it was given.
+            outcome.set(docs[index]._id, result);
+          });
 
-        // Fetch the current revision for every id in one request. This MUST use
-        // fetchRevs (POST /_all_docs with the keys in the request body), not
-        // list({ keys }) which puts the keys in the query string: a real batch
-        // of segment ids overflows CouchDB's URL limit and the whole request
-        // fails with 414 URI Too Long (so every segment in the batch fails to
-        // register). POST /_all_docs has no such limit.
+        const docs = [...byId.values()].map(({ doc }) => doc);
+        record(docs, await withCouchRetry(() => segmentsClient.bulk({ docs })));
+
+        // A doc that already exists (a re-post of the same segment, or a
+        // recreate after delete) comes back as a 409 conflict. Only for those,
+        // fetch the current rev and retry once, so a re-post still upserts.
         //
-        // _all_docs returns a row for a tombstoned id with value.deleted === true
-        // and the tombstone's rev, which we must reuse so a recreate-after-delete
-        // does not 409. A never-existed id comes back as an error row (not_found)
-        // with no value, which we skip so the doc is inserted without a _rev.
-        const existing = await withCouchRetry(() =>
-          segmentsClient.fetchRevs({ keys: ids })
-        );
-
-        const revById = new Map<string, string>();
-        for (const row of existing.rows) {
-          // fetchRevs rows are a union of found rows ({ id, value.rev }, with
-          // value.deleted on a tombstone) and not_found rows ({ key, error });
-          // narrow both off one cast and keep only rows that carry a rev.
-          const r = row as { id?: string; value?: { rev?: string } };
-          if (r.id && r.value?.rev) {
-            revById.set(r.id, r.value.rev);
+        // This MUST use fetchRevs (POST /_all_docs with the keys in the request
+        // body), not list({ keys }) which puts the keys in the query string: a
+        // real batch of segment ids overflows CouchDB's URL limit (414).
+        // _all_docs returns a row for a tombstoned id with value.deleted ===
+        // true and the tombstone's rev, which we reuse so a recreate-after-
+        // delete does not 409 again. A never-existed id comes back as an error
+        // row (not_found) with no value and is not retried.
+        const conflictIds = docs
+          .filter(({ _id }) => outcome.get(_id)?.error === 'conflict')
+          .map(({ _id }) => _id);
+        if (conflictIds.length > 0) {
+          const existing = await withCouchRetry(() =>
+            segmentsClient.fetchRevs({ keys: conflictIds })
+          );
+          const revById = new Map<string, string>();
+          for (const row of existing.rows) {
+            // fetchRevs rows are a union of found rows ({ id, value.rev }, with
+            // value.deleted on a tombstone) and not_found rows ({ key, error });
+            // narrow both off one cast and keep only rows that carry a rev.
+            const r = row as { id?: string; value?: { rev?: string } };
+            if (r.id && r.value?.rev) {
+              revById.set(r.id, r.value.rev);
+            }
+          }
+          const retryDocs = byIdDocs(byId, conflictIds)
+            .filter((doc) => revById.has(doc._id))
+            .map((doc) => ({ ...doc, _rev: revById.get(doc._id) }));
+          if (retryDocs.length > 0) {
+            record(
+              retryDocs,
+              await withCouchRetry(() =>
+                segmentsClient.bulk({ docs: retryDocs })
+              )
+            );
           }
         }
 
-        const docs = [...byId.values()].map(({ doc }) => {
-          const rev = revById.get(doc._id);
-          return rev ? { ...doc, _rev: rev } : doc;
-        });
-
-        const results = await withCouchRetry(() =>
-          segmentsClient.bulk({ docs })
-        );
-
-        // Map each per-doc result back to its prepared segment by index: bulk
-        // preserves the order of the docs it was given.
-        results.forEach((result, index) => {
-          const p = docs[index];
-          const source = byId.get(p._id);
-          if (!source) return;
+        for (const [docId, source] of byId) {
+          const result = outcome.get(docId);
+          if (!result) continue;
           if (result.error) {
             failed.push(
               registrationError(
@@ -202,7 +230,7 @@ const postSegments: FastifyPluginCallback = (fastify, _, next) => {
           } else {
             registered.push(source.segment);
           }
-        });
+        }
       } catch (err) {
         // The bulk fetch or write failed as a whole (e.g. CouchDB unreachable
         // after retries). Every prepared segment in the batch failed.
