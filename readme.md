@@ -85,6 +85,25 @@ to receive a whole request, `0` disables) and `CONNECTION_TIMEOUT_MS` (default
 `0`, socket inactivity timeout, `0` disables). The gateway keeps Node's
 `headersTimeout` above `KEEP_ALIVE_TIMEOUT_MS` as Node requires.
 
+Long-poll for new segments (gateway extension, not part of the TAMS spec):
+`GET /flows/{id}/segments?wait_ms=<ms>&newer_than=<sec>:<nanosec>` answers like
+a plain listing, but when the flow has no segment ending after `newer_than` (a
+TAI timestamp, the format used in timeranges) it holds the request until a
+segment is registered for that flow or `wait_ms` elapses, so a live reader sees a
+new segment the moment it is registered instead of up to one poll interval later.
+On timeout it answers with the current result. Without both parameters, or when
+something newer already exists, it answers immediately. Example:
+`GET /flows/<flow-id>/segments?timerange=[1700000000:0_&wait_ms=20000&newer_than=1700000012:0`.
+Settings: `LONG_POLL_MAX_WAIT_MS` (default `25000`, a larger `wait_ms` is clamped
+to it; keep it below your ingress idle timeout and `KEEP_ALIVE_TIMEOUT_MS`, `0`
+disables the feature), `LONG_POLL_MAX_WAITERS` (default `1000`, requests held at
+once) and `LONG_POLL_MAX_WAITERS_PER_FLOW` (default `200`). A request over a cap
+is answered immediately as if `wait_ms` was absent. The held time is reported as
+`held` in `Server-Timing` and the timing log. Held requests live in memory and are
+woken only by segments registered through the same process, so this assumes a
+single gateway instance (as the deletion worker does); with several pods a reader
+whose request waits on a different pod than the writer's simply times out.
+
 If you are using the couchDB and Minio services from OSC then this file will look like:
 
 ```
