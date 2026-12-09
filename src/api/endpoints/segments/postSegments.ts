@@ -6,6 +6,7 @@ import { segmentsClient } from '../../../db/client';
 import { segmentKeys } from '../../utils/timerange';
 import withCouchRetry from '../../../db/withCouchRetry';
 import notifyWebhooks from '../../utils/notifyWebhooks';
+import { StepTimer } from '../../utils/stepTimer';
 
 // A single segment or an array of segments, per the TAMS spec.
 const PostSegmentsBody = Type.Union([Segment, Type.Array(Segment)]);
@@ -113,6 +114,8 @@ const postSegments: FastifyPluginCallback = (fastify, _, next) => {
     const body = request.body;
     const segments = Array.isArray(body) ? body : [body];
 
+    const timer = new StepTimer();
+    const registeredAt = Date.now();
     const failed: FailedSegment[] = [];
     const prepared: PreparedSegment[] = [];
 
@@ -132,7 +135,8 @@ const postSegments: FastifyPluginCallback = (fastify, _, next) => {
             _id: `${id}:${tsStart}:${segment.object_id}`,
             flow_id: id,
             ts_start: tsStart,
-            ts_end: tsEnd
+            ts_end: tsEnd,
+            registered_at: registeredAt
           }
         });
       } catch (err) {
@@ -173,7 +177,12 @@ const postSegments: FastifyPluginCallback = (fastify, _, next) => {
           });
 
         const docs = [...byId.values()].map(({ doc }) => doc);
-        record(docs, await withCouchRetry(() => segmentsClient.bulk({ docs })));
+        record(
+          docs,
+          await timer.time('bulk', () =>
+            withCouchRetry(() => segmentsClient.bulk({ docs }))
+          )
+        );
 
         // A doc that already exists (a re-post of the same segment, or a
         // recreate after delete) comes back as a 409 conflict. Only for those,
@@ -190,8 +199,10 @@ const postSegments: FastifyPluginCallback = (fastify, _, next) => {
           .filter(({ _id }) => outcome.get(_id)?.error === 'conflict')
           .map(({ _id }) => _id);
         if (conflictIds.length > 0) {
-          const existing = await withCouchRetry(() =>
-            segmentsClient.fetchRevs({ keys: conflictIds })
+          const existing = await timer.time('revs', () =>
+            withCouchRetry(() =>
+              segmentsClient.fetchRevs({ keys: conflictIds })
+            )
           );
           const revById = new Map<string, string>();
           for (const row of existing.rows) {
@@ -209,8 +220,8 @@ const postSegments: FastifyPluginCallback = (fastify, _, next) => {
           if (retryDocs.length > 0) {
             record(
               retryDocs,
-              await withCouchRetry(() =>
-                segmentsClient.bulk({ docs: retryDocs })
+              await timer.time('bulk', () =>
+                withCouchRetry(() => segmentsClient.bulk({ docs: retryDocs }))
               )
             );
           }
@@ -241,6 +252,22 @@ const postSegments: FastifyPluginCallback = (fastify, _, next) => {
       }
     }
 
+    const logTiming = () =>
+      request.log.info(
+        {
+          flowId: id,
+          segments: segments.length,
+          failed: failed.length,
+          timingMs: timer.fields()
+        },
+        'segment registration timing'
+      );
+
+    // Steps measured so far go out as Server-Timing; the webhook step runs after
+    // the reply, so it is only in the log line below.
+    const serverTiming = timer.header();
+    if (serverTiming) reply.header('Server-Timing', serverTiming);
+
     // Reply first: webhook delivery must not delay the response. notifyWebhooks
     // never throws; the catch is a last guard against an unhandled rejection.
     if (failed.length > 0) {
@@ -252,16 +279,23 @@ const postSegments: FastifyPluginCallback = (fastify, _, next) => {
     // Emit the segments-added notification for the segments that registered,
     // after the reply has been sent. Skip when none succeeded.
     if (registered.length > 0) {
-      notifyWebhooks(
-        'flows/segments_added',
-        { flow_id: id, segments: registered },
-        { flowId: id }
-      ).catch((err) => {
-        request.log.error(
-          { err },
-          'segments_added webhook notification failed'
-        );
-      });
+      timer
+        .time('webhooks', () =>
+          notifyWebhooks(
+            'flows/segments_added',
+            { flow_id: id, segments: registered },
+            { flowId: id }
+          )
+        )
+        .catch((err) => {
+          request.log.error(
+            { err },
+            'segments_added webhook notification failed'
+          );
+        })
+        .finally(() => logTiming());
+    } else {
+      logTiming();
     }
   });
   next();

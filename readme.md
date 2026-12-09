@@ -214,6 +214,17 @@ gateway instance or directly in the database takes effect within the TTL. As a
 basic SSRF mitigation, delivery to non-HTTP(S) URLs and the cloud
 metadata address is refused.
 
+## Request timing
+
+`POST /flows/{id}/segments` and `GET /flows/{id}/segments` report where the time
+went in a `Server-Timing` response header and in one structured log line per
+request (`timingMs`). Steps: `bulk` and `revs` (rev lookup, only on a re-post) for
+POST, `window`, `find` and `sign` for GET. The POST log line also carries
+`webhooks`, which runs after the reply. Each registered segment document stores a
+`registered_at` epoch-millisecond write time (internal, never returned by the
+API); the GET log line reports `newestSegmentAgeMs`, the age of the newest
+returned segment, to measure how soon a segment becomes visible.
+
 ## Inspector UI
 
 A built-in, read-only inspector is served at `/ui` (enabled by default; set

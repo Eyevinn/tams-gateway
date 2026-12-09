@@ -13,6 +13,7 @@ import {
   WindowStart
 } from '../../utils/segmentWindow';
 import httpError from '../../utils/http-error';
+import { StepTimer } from '../../utils/stepTimer';
 
 const SegmentsArray = Type.Array(Segment);
 
@@ -105,6 +106,7 @@ const listSegments: FastifyPluginCallback = (fastify, _, next) => {
     const { id } = request.params;
     const { timerange, limit, reverse_order, page } = request.query;
 
+    const timer = new StepTimer();
     const selector: MangoSelector = { flow_id: id };
     let windowStart: WindowStart = { empty: false, lowerTsStart: null };
     if (timerange) {
@@ -127,7 +129,9 @@ const listSegments: FastifyPluginCallback = (fastify, _, next) => {
       }
       // Bound ts_start from below too, so the query reads the window and not
       // every older segment of the flow. See findWindowStart.
-      windowStart = await findWindowStart(id, bounds);
+      windowStart = await timer.time('window', () =>
+        findWindowStart(id, bounds)
+      );
       if (!windowStart.empty && windowStart.lowerTsStart !== null) {
         selector.ts_start = withLowerTsStart(
           selector.ts_start as Record<string, string> | undefined,
@@ -157,11 +161,13 @@ const listSegments: FastifyPluginCallback = (fastify, _, next) => {
     // A window that no segment ends after cannot hold any, so skip the query.
     const result = windowStart.empty
       ? { docs: [] as Array<Static<typeof DBSegment>> }
-      : await segmentsClient.find({
-          selector,
-          sort: [{ flow_id: dir }, { ts_start: dir }],
-          limit: max + 1
-        });
+      : await timer.time('find', () =>
+          segmentsClient.find({
+            selector,
+            sort: [{ flow_id: dir }, { ts_start: dir }],
+            limit: max + 1
+          })
+        );
 
     const hasMore = result.docs.length > max;
     const pageDocs = hasMore ? result.docs.slice(0, max) : result.docs;
@@ -170,14 +176,41 @@ const listSegments: FastifyPluginCallback = (fastify, _, next) => {
     // ts_start values) a repeat.
     const nextKey = hasMore ? result.docs[max].ts_start : undefined;
 
-    const segments = await Promise.all(
-      pageDocs.map(async (doc) => ({
-        object_id: doc.object_id,
-        timerange: doc.timerange,
-        sample_count: doc.sample_count,
-        sample_offset: doc.sample_offset,
-        get_urls: [{ url: await createS3URL('GET', doc.object_id) }]
-      }))
+    const segments = await timer.time('sign', () =>
+      Promise.all(
+        pageDocs.map(async (doc) => ({
+          object_id: doc.object_id,
+          timerange: doc.timerange,
+          sample_count: doc.sample_count,
+          sample_offset: doc.sample_offset,
+          get_urls: [{ url: await createS3URL('GET', doc.object_id) }]
+        }))
+      )
+    );
+
+    // Newest segment's write-to-read delay: how long after the gateway
+    // registered it the segment became visible to this query. Only meaningful
+    // for the newest segment of a live flow; absent on pre-existing docs.
+    const newestRegisteredAt = pageDocs.reduce<number | undefined>(
+      (max, doc) =>
+        doc.registered_at !== undefined &&
+        (max === undefined || doc.registered_at > max)
+          ? doc.registered_at
+          : max,
+      undefined
+    );
+    const serverTiming = timer.header();
+    if (serverTiming) reply.header('Server-Timing', serverTiming);
+    request.log.info(
+      {
+        flowId: id,
+        count: pageDocs.length,
+        timingMs: timer.fields(),
+        ...(newestRegisteredAt !== undefined
+          ? { newestSegmentAgeMs: Date.now() - newestRegisteredAt }
+          : {})
+      },
+      'segment listing timing'
     );
 
     reply.header('X-Paging-Limit', String(max));

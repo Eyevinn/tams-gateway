@@ -213,6 +213,23 @@ describe('postSegments', () => {
     await app.close();
   });
 
+  it('stores a registered_at write time and reports Server-Timing', async () => {
+    const before = Date.now();
+    mockClient.bulk.mockImplementation(async ({ docs }) => bulkOk(docs));
+    const app = buildApp(postSegments);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/segments',
+      payload: { object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' }
+    });
+    expect(res.statusCode).toBe(201);
+    const doc = mockClient.bulk.mock.calls[0][0].docs[0];
+    expect(doc.registered_at).toBeGreaterThanOrEqual(before);
+    expect(doc.registered_at).toBeLessThanOrEqual(Date.now());
+    expect(res.headers['server-timing']).toMatch(/^bulk;dur=\d/);
+    await app.close();
+  });
+
   it('rejects a malformed timerange', async () => {
     const app = buildApp(postSegments);
     const res = await app.inject({
@@ -377,6 +394,29 @@ describe('listSegments', () => {
 
     const body = res.json();
     expect(body[0].get_urls[0].url).toBe('https://s3.example/signed');
+    await app.close();
+  });
+
+  it('reports step timings and never exposes registered_at', async () => {
+    mockWindowFind({
+      docs: [
+        {
+          object_id: 'bucket/obj-1',
+          timerange: '[0:0_10:0)',
+          registered_at: Date.now() - 50
+        }
+      ]
+    });
+    const app = buildApp(listSegments);
+    const res = await app.inject({
+      method: 'GET',
+      url: '/flows/flow-1/segments?timerange=[5:0_15:0)'
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.headers['server-timing']).toMatch(
+      /^window;dur=[\d.]+, find;dur=[\d.]+, sign;dur=[\d.]+$/
+    );
+    expect(JSON.stringify(res.json())).not.toContain('registered_at');
     await app.close();
   });
 
