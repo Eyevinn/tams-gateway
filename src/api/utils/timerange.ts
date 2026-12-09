@@ -37,7 +37,7 @@ export const toKey = (ns: bigint): string => {
   return s.padStart(KEY_WIDTH, '0');
 };
 
-const parseTimestamp = (value: string): bigint => {
+export const parseTimestamp = (value: string): bigint => {
   const [sec, ns = '0'] = value.split(':');
   if (!/^\d+$/.test(sec) || !/^\d+$/.test(ns)) {
     throw new Error(`Invalid timestamp "${value}"`);

@@ -6,6 +6,7 @@ import { segmentsClient } from '../../../db/client';
 import { segmentKeys } from '../../utils/timerange';
 import withCouchRetry from '../../../db/withCouchRetry';
 import notifyWebhooks from '../../utils/notifyWebhooks';
+import { notifySegments } from '../../utils/segmentNotifier';
 import { StepTimer } from '../../utils/stepTimer';
 
 // A single segment or an array of segments, per the TAMS spec.
@@ -262,6 +263,10 @@ const postSegments: FastifyPluginCallback = (fastify, _, next) => {
         },
         'segment registration timing'
       );
+
+    // Wake long-polling readers of this flow (GET ...?wait_ms=) now that the
+    // segments are stored, before the reply so they do not wait on it.
+    if (registered.length > 0) notifySegments(id);
 
     // Steps measured so far go out as Server-Timing; the webhook step runs after
     // the reply, so it is only in the log line below.

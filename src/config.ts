@@ -26,6 +26,11 @@ export interface Config {
   keepAliveTimeoutMs: number;
   requestTimeoutMs: number;
   connectionTimeoutMs: number;
+  // Long-poll for new segments (GET /flows/{id}/segments?wait_ms=...). See
+  // DEFAULT_LONG_POLL_MAX_WAIT_MS.
+  longPollMaxWaitMs: number;
+  longPollMaxWaiters: number;
+  longPollMaxWaitersPerFlow: number;
 }
 
 // Shared defaults so a single source defines them. createS3URL reads the region
@@ -61,6 +66,16 @@ export const DEFAULT_WEBHOOK_CACHE_TTL_MS = 5000;
 // Per-webhook delivery timeout (ms) for outbound event POSTs. A slow or hung
 // subscriber must not stall the API request that triggered the event.
 export const DEFAULT_WEBHOOK_TIMEOUT_MS = 5000;
+// Long-poll for new segments (a gateway extension of GET /flows/{id}/segments).
+// The longest a request may be held (ms); a larger wait_ms is clamped to it. It
+// must stay below the idle timeout of typical ingresses (often 30-60 s) and
+// below KEEP_ALIVE_TIMEOUT_MS. 0 disables the long-poll. The cap on requests
+// held at once (in total and per flow) keeps a flood of pollers from piling up
+// open connections; a request over the cap is answered immediately, as without
+// wait_ms. Held requests live in this process only (single gateway instance).
+export const DEFAULT_LONG_POLL_MAX_WAIT_MS = 25000;
+export const DEFAULT_LONG_POLL_MAX_WAITERS = 1000;
+export const DEFAULT_LONG_POLL_MAX_WAITERS_PER_FLOW = 200;
 
 // Parse a boolean env var. Treats unset as the provided default; "false"/"0"/"no"
 // (case-insensitive) as false; everything else present as true.
@@ -154,6 +169,18 @@ export const loadConfig = (): Config => {
     connectionTimeoutMs: parseMs(
       process.env.CONNECTION_TIMEOUT_MS,
       DEFAULT_CONNECTION_TIMEOUT_MS
+    ),
+    longPollMaxWaitMs: parseMs(
+      process.env.LONG_POLL_MAX_WAIT_MS,
+      DEFAULT_LONG_POLL_MAX_WAIT_MS
+    ),
+    longPollMaxWaiters: parseMs(
+      process.env.LONG_POLL_MAX_WAITERS,
+      DEFAULT_LONG_POLL_MAX_WAITERS
+    ),
+    longPollMaxWaitersPerFlow: parseMs(
+      process.env.LONG_POLL_MAX_WAITERS_PER_FLOW,
+      DEFAULT_LONG_POLL_MAX_WAITERS_PER_FLOW
     )
   };
 };
