@@ -77,6 +77,14 @@ a flow live), `LIVE_WINDOW_SEC` (default `300`, span in seconds of the live
 HLS playlist DVR window ending at the live edge) and `WEBHOOK_TIMEOUT_MS` (default
 `5000`, per-webhook delivery timeout in milliseconds for outbound event POSTs).
 
+HTTP server timeouts (milliseconds): `KEEP_ALIVE_TIMEOUT_MS` (default `65000`,
+how long an idle keep-alive connection is held open; Node's own default of 5 s is
+shorter than typical ingress idle timeouts, which makes clients reuse sockets the
+gateway has already closed), `REQUEST_TIMEOUT_MS` (default `300000`, time allowed
+to receive a whole request, `0` disables) and `CONNECTION_TIMEOUT_MS` (default
+`0`, socket inactivity timeout, `0` disables). The gateway keeps Node's
+`headersTimeout` above `KEEP_ALIVE_TIMEOUT_MS` as Node requires.
+
 If you are using the couchDB and Minio services from OSC then this file will look like:
 
 ```

@@ -22,6 +22,10 @@ export interface Config {
   // static assets and the /ui route; when false they are not registered at all
   // (lean conformance API). Optional, NOT in REQUIRED_ENV, default ON.
   enableUi: boolean;
+  // HTTP server timeouts (ms). See DEFAULT_KEEP_ALIVE_TIMEOUT_MS.
+  keepAliveTimeoutMs: number;
+  requestTimeoutMs: number;
+  connectionTimeoutMs: number;
 }
 
 // Shared defaults so a single source defines them. createS3URL reads the region
@@ -40,6 +44,15 @@ export const DEFAULT_LIVE_WINDOW_SEC = 300;
 // Inspector UI defaults ON (ADR-007 D4): the inspector is the human value of
 // "single-click runnable", is read-only and cheap. Set ENABLE_UI=false to drop it.
 export const DEFAULT_ENABLE_UI = true;
+// HTTP server timeouts. Node's default keep-alive timeout is 5 s, below the idle
+// timeout of typical ingress / load balancers, so a client can reuse a socket
+// the gateway has just closed ("connection closed before message completed").
+// 65 s outlives the common 60 s ingress idle timeout. The request timeout is
+// Node's default (5 min, whole request incl. body); the connection timeout
+// defaults to 0 (disabled, Fastify's default).
+export const DEFAULT_KEEP_ALIVE_TIMEOUT_MS = 65000;
+export const DEFAULT_REQUEST_TIMEOUT_MS = 300000;
+export const DEFAULT_CONNECTION_TIMEOUT_MS = 0;
 // Per-webhook delivery timeout (ms) for outbound event POSTs. A slow or hung
 // subscriber must not stall the API request that triggered the event.
 export const DEFAULT_WEBHOOK_TIMEOUT_MS = 5000;
@@ -54,6 +67,17 @@ export const parseBool = (
   const v = value.trim().toLowerCase();
   if (v === 'false' || v === '0' || v === 'no' || v === '') return false;
   return true;
+};
+
+// Parse a non-negative number of milliseconds from an env var, falling back to
+// the default when unset, empty or not a valid number.
+export const parseMs = (
+  value: string | undefined,
+  fallback: number
+): number => {
+  if (value === undefined || value.trim() === '') return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
 };
 
 // Parse a comma-separated CORS_ORIGIN allow-list, or `true` (reflect any origin)
@@ -113,6 +137,18 @@ export const loadConfig = (): Config => {
     liveRecencyWindow: process.env.LIVE_RECENCY_WINDOW
       ? Number(process.env.LIVE_RECENCY_WINDOW)
       : DEFAULT_LIVE_RECENCY_WINDOW,
-    enableUi: parseBool(process.env.ENABLE_UI, DEFAULT_ENABLE_UI)
+    enableUi: parseBool(process.env.ENABLE_UI, DEFAULT_ENABLE_UI),
+    keepAliveTimeoutMs: parseMs(
+      process.env.KEEP_ALIVE_TIMEOUT_MS,
+      DEFAULT_KEEP_ALIVE_TIMEOUT_MS
+    ),
+    requestTimeoutMs: parseMs(
+      process.env.REQUEST_TIMEOUT_MS,
+      DEFAULT_REQUEST_TIMEOUT_MS
+    ),
+    connectionTimeoutMs: parseMs(
+      process.env.CONNECTION_TIMEOUT_MS,
+      DEFAULT_CONNECTION_TIMEOUT_MS
+    )
   };
 };

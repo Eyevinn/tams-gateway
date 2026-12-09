@@ -74,4 +74,20 @@ describe('loadConfig', () => {
       'https://b.example'
     ]);
   });
+
+  it('defaults and parses the HTTP server timeouts', () => {
+    delete process.env.KEEP_ALIVE_TIMEOUT_MS;
+    delete process.env.REQUEST_TIMEOUT_MS;
+    delete process.env.CONNECTION_TIMEOUT_MS;
+    let config = loadConfig();
+    expect(config.keepAliveTimeoutMs).toBe(65000);
+    expect(config.requestTimeoutMs).toBe(300000);
+    expect(config.connectionTimeoutMs).toBe(0);
+
+    process.env.KEEP_ALIVE_TIMEOUT_MS = '90000';
+    process.env.REQUEST_TIMEOUT_MS = 'bogus';
+    config = loadConfig();
+    expect(config.keepAliveTimeoutMs).toBe(90000);
+    expect(config.requestTimeoutMs).toBe(300000);
+  });
 });
