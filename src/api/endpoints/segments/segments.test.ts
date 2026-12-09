@@ -19,7 +19,8 @@ vi.mock('../../utils/createS3URL', () => ({
   default: vi.fn(async () => 'https://s3.example/signed')
 }));
 
-import { segmentsClient } from '../../../db/client';
+import { segmentsClient, webhooksClient } from '../../../db/client';
+import { invalidateWebhookCache } from '../../utils/notifyWebhooks';
 import postSegments from './postSegments';
 import listSegments from './listSegments';
 
@@ -92,6 +93,42 @@ beforeEach(() => {
 });
 
 describe('postSegments', () => {
+  it('replies without waiting for a slow webhook', async () => {
+    invalidateWebhookCache();
+    const find = webhooksClient.find as unknown as Mock;
+    find.mockResolvedValueOnce({
+      docs: [
+        {
+          id: 'wh-1',
+          url: 'https://hook.example.com/x',
+          events: ['flows/segments_added'],
+          status: 'started'
+        }
+      ]
+    });
+    // The subscriber never answers; the POST must still complete.
+    const fetchMock = vi.fn(() => new Promise(() => undefined));
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const id = 'flow-1:00000000000000000000:bucket/obj-1';
+      mockClient.fetchRevs.mockResolvedValue(allDocsResponse([id]));
+      mockClient.bulk.mockResolvedValue([{ id, rev: '1-new' }]);
+      const app = buildApp(postSegments);
+      const res = await app.inject({
+        method: 'POST',
+        url: '/flows/flow-1/segments',
+        payload: { object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' }
+      });
+      expect(res.statusCode).toBe(201);
+      // Delivery was still started, just not awaited.
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+      await app.close();
+    } finally {
+      vi.unstubAllGlobals();
+      invalidateWebhookCache();
+    }
+  });
+
   it('upserts a new segment with derived flow_id and keys', async () => {
     const id = 'flow-1:00000000000000000000:bucket/obj-1';
     mockClient.fetchRevs.mockResolvedValue(allDocsResponse([id]));

@@ -53,6 +53,11 @@ export const DEFAULT_ENABLE_UI = true;
 export const DEFAULT_KEEP_ALIVE_TIMEOUT_MS = 65000;
 export const DEFAULT_REQUEST_TIMEOUT_MS = 300000;
 export const DEFAULT_CONNECTION_TIMEOUT_MS = 0;
+// How long (ms) the list of active webhooks is cached in memory before it is
+// re-read from the database. Webhook create/update/delete through this API
+// invalidates the cache immediately; the TTL only bounds staleness for changes
+// made elsewhere (another gateway pod, direct DB edits). 0 disables the cache.
+export const DEFAULT_WEBHOOK_CACHE_TTL_MS = 5000;
 // Per-webhook delivery timeout (ms) for outbound event POSTs. A slow or hung
 // subscriber must not stall the API request that triggered the event.
 export const DEFAULT_WEBHOOK_TIMEOUT_MS = 5000;

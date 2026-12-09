@@ -213,20 +213,27 @@ const postSegments: FastifyPluginCallback = (fastify, _, next) => {
       }
     }
 
-    // Emit the segments-added notification for the segments that registered
-    // (never throws). Skip when none succeeded.
-    if (registered.length > 0) {
-      await notifyWebhooks(
-        'flows/segments_added',
-        { flow_id: id, segments: registered },
-        { flowId: id }
-      );
-    }
-
+    // Reply first: webhook delivery must not delay the response. notifyWebhooks
+    // never throws; the catch is a last guard against an unhandled rejection.
     if (failed.length > 0) {
       reply.code(200).send({ failed_segments: failed });
     } else {
       reply.code(201).send(undefined);
+    }
+
+    // Emit the segments-added notification for the segments that registered,
+    // after the reply has been sent. Skip when none succeeded.
+    if (registered.length > 0) {
+      notifyWebhooks(
+        'flows/segments_added',
+        { flow_id: id, segments: registered },
+        { flowId: id }
+      ).catch((err) => {
+        request.log.error(
+          { err },
+          'segments_added webhook notification failed'
+        );
+      });
     }
   });
   next();

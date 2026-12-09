@@ -206,7 +206,12 @@ any `GET`. Whether webhooks are supported is advertised in
 
 Delivery is best-effort with a per-webhook timeout (`WEBHOOK_TIMEOUT_MS`); a slow
 or failing subscriber never blocks or fails the API request that triggered the
-event. As a basic SSRF mitigation, delivery to non-HTTP(S) URLs and the cloud
+event. `flows/segments_added` is sent after the segment POST has been answered.
+The list of active webhooks is cached in memory for `WEBHOOK_CACHE_TTL_MS`
+(default `5000`, `0` disables the cache) and the cache is cleared whenever a
+webhook is created, updated or deleted through the API; a change made by another
+gateway instance or directly in the database takes effect within the TTL. As a
+basic SSRF mitigation, delivery to non-HTTP(S) URLs and the cloud
 metadata address is refused.
 
 ## Inspector UI
