@@ -106,8 +106,14 @@ describe('postSegments', () => {
         }
       ]
     });
-    // The subscriber never answers; the POST must still complete.
-    const fetchMock = vi.fn(() => new Promise(() => undefined));
+    // The subscriber answers only when told; the POST must complete before.
+    let answer!: () => void;
+    const fetchMock = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          answer = () => resolve({ ok: true, status: 200 });
+        })
+    );
     vi.stubGlobal('fetch', fetchMock);
     try {
       const id = 'flow-1:00000000000000000000:bucket/obj-1';
@@ -121,7 +127,62 @@ describe('postSegments', () => {
       expect(res.statusCode).toBe(201);
       // Delivery was still started, just not awaited.
       await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+      // Let the delivery finish so close() (which now drains it) returns.
+      answer();
       await app.close();
+    } finally {
+      vi.unstubAllGlobals();
+      invalidateWebhookCache();
+    }
+  });
+
+  it('shutdown waits for an in-flight webhook delivery', async () => {
+    invalidateWebhookCache();
+    const find = webhooksClient.find as unknown as Mock;
+    find.mockResolvedValueOnce({
+      docs: [
+        {
+          id: 'wh-1',
+          url: 'https://hook.example.com/x',
+          events: ['flows/segments_added'],
+          status: 'started'
+        }
+      ]
+    });
+    let finish!: () => void;
+    let delivered = false;
+    const fetchMock = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          finish = () => {
+            delivered = true;
+            resolve({ ok: true, status: 200 });
+          };
+        })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const id = 'flow-1:00000000000000000000:bucket/obj-1';
+      mockClient.bulk.mockResolvedValue([{ id, rev: '1-new' }]);
+      const app = buildApp(postSegments);
+      const res = await app.inject({
+        method: 'POST',
+        url: '/flows/flow-1/segments',
+        payload: { object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' }
+      });
+      expect(res.statusCode).toBe(201);
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+      let closed = false;
+      const closing = app.close().then(() => {
+        closed = true;
+      });
+      await new Promise((r) => setTimeout(r, 50));
+      // close() is still waiting for the delivery.
+      expect(closed).toBe(false);
+      finish();
+      await closing;
+      expect(delivered).toBe(true);
     } finally {
       vi.unstubAllGlobals();
       invalidateWebhookCache();

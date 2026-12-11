@@ -8,6 +8,10 @@ import withCouchRetry from '../../../db/withCouchRetry';
 import notifyWebhooks from '../../utils/notifyWebhooks';
 import { notifySegments } from '../../utils/segmentNotifier';
 import { StepTimer } from '../../utils/stepTimer';
+import { drainPending, trackPending } from '../../utils/pendingWork';
+
+// Longest shutdown waits for in-flight webhook deliveries.
+const SHUTDOWN_WEBHOOK_WAIT_MS = 5000;
 
 // A single segment or an array of segments, per the TAMS spec.
 const PostSegmentsBody = Type.Union([Segment, Type.Array(Segment)]);
@@ -106,6 +110,11 @@ const registrationError = (
 // failures (continuing past failures, per the spec) when some could not be
 // registered.
 const postSegments: FastifyPluginCallback = (fastify, _, next) => {
+  // Webhooks run after the reply, so close() does not wait for them: drain the
+  // pending deliveries (capped) so a SIGTERM does not lose segments_added events.
+  fastify.addHook('onClose', async () => {
+    await drainPending(SHUTDOWN_WEBHOOK_WAIT_MS);
+  });
   fastify.post<{
     Body: Static<typeof PostSegmentsBody>;
     Reply: Static<typeof FailedSegments> | undefined;
@@ -284,21 +293,23 @@ const postSegments: FastifyPluginCallback = (fastify, _, next) => {
     // Emit the segments-added notification for the segments that registered,
     // after the reply has been sent. Skip when none succeeded.
     if (registered.length > 0) {
-      timer
-        .time('webhooks', () =>
-          notifyWebhooks(
-            'flows/segments_added',
-            { flow_id: id, segments: registered },
-            { flowId: id }
+      trackPending(
+        timer
+          .time('webhooks', () =>
+            notifyWebhooks(
+              'flows/segments_added',
+              { flow_id: id, segments: registered },
+              { flowId: id }
+            )
           )
-        )
-        .catch((err) => {
-          request.log.error(
-            { err },
-            'segments_added webhook notification failed'
-          );
-        })
-        .finally(() => logTiming());
+          .catch((err) => {
+            request.log.error(
+              { err },
+              'segments_added webhook notification failed'
+            );
+          })
+          .finally(() => logTiming())
+      );
     } else {
       logTiming();
     }
