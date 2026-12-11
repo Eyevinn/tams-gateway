@@ -134,6 +134,21 @@ describe('listSegments long-poll', () => {
     expect(heldCount()).toBe(0);
   });
 
+  it('shutdown releases held waiters at once with the current listing', async () => {
+    await build();
+    const pending = list('wait_ms=20000&newer_than=10:0');
+    await flush();
+    expect(heldCount()).toBe(1);
+
+    const started = Date.now();
+    await app.close();
+    const res = await pending;
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toHaveLength(1);
+    expect(heldCount()).toBe(0);
+  });
+
   it('is not woken by a POST to another flow', async () => {
     await build();
     let answered = false;

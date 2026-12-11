@@ -19,7 +19,7 @@ import {
 } from '../../utils/segmentWindow';
 import httpError from '../../utils/http-error';
 import { StepTimer } from '../../utils/stepTimer';
-import { hold } from '../../utils/segmentNotifier';
+import { hold, releaseAll } from '../../utils/segmentNotifier';
 
 const SegmentsArray = Type.Array(Segment);
 
@@ -115,6 +115,12 @@ const pagingTimerange = (
 // ts_start cursor: one extra row is fetched to detect whether a next page
 // exists, and its ts_start becomes the next cursor (X-Paging-NextKey / Link).
 const listSegments: FastifyPluginCallback = (fastify, _, next) => {
+  // On shutdown, answer every held long-poll now (as if its wait timed out)
+  // before the server starts waiting for connections to finish. preClose runs
+  // before close() stops waiting on in-flight requests.
+  fastify.addHook('preClose', async () => {
+    releaseAll();
+  });
   fastify.get<{
     Reply: Static<typeof SegmentsArray | typeof ErrorResponse>;
     Params: Static<typeof ListSegmentsParams>;

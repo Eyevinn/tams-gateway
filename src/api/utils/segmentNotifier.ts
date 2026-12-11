@@ -95,3 +95,12 @@ export const notifySegments = (flowId: string): void => {
 
 // Number of requests currently held (all flows). For tests and diagnostics.
 export const heldCount = (): number => total;
+
+// Release every held request at once, as if its wait had timed out: each answers
+// with the current listing. Called on shutdown so held long-polls do not keep
+// server.close() waiting up to the maximum wait.
+export const releaseAll = (): void => {
+  for (const set of [...waiters.values()]) {
+    for (const waiter of [...set]) waiter.settle('timeout');
+  }
+};
