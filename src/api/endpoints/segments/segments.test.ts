@@ -381,6 +381,52 @@ describe('postSegments', () => {
     await app.close();
   });
 
+  it('retries a conflicting doc once without a rev when no rev row exists', async () => {
+    const id = 'flow-1:00000000000000000000:bucket/obj-1';
+    mockClient.bulk
+      .mockResolvedValueOnce([
+        { id, error: 'conflict', reason: 'Document update conflict.' }
+      ])
+      .mockResolvedValueOnce([{ id, rev: '1-new' }]);
+    // The doc vanished between the write and the rev lookup: not_found row.
+    mockClient.fetchRevs.mockResolvedValue(allDocsResponse([id]));
+
+    const app = buildApp(postSegments);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/segments',
+      payload: { object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' }
+    });
+    expect(res.statusCode).toBe(201);
+    expect(mockClient.bulk).toHaveBeenCalledTimes(2);
+    expect(mockClient.bulk.mock.calls[1][0].docs[0]._rev).toBeUndefined();
+    await app.close();
+  });
+
+  it('reports the real error when the rev-less retry still conflicts', async () => {
+    const id = 'flow-1:00000000000000000000:bucket/obj-1';
+    const conflict = [
+      { id, error: 'conflict', reason: 'Document update conflict.' }
+    ];
+    mockClient.bulk
+      .mockResolvedValueOnce(conflict)
+      .mockResolvedValueOnce(conflict);
+    mockClient.fetchRevs.mockResolvedValue(allDocsResponse([id]));
+
+    const app = buildApp(postSegments);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/segments',
+      payload: { object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' }
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().failed_segments[0].error.summary).toBe(
+      'Document update conflict.'
+    );
+    expect(mockClient.bulk).toHaveBeenCalledTimes(2);
+    await app.close();
+  });
+
   it('fails only the bad timerange and bulk-writes the rest', async () => {
     const goodId = 'flow-1:00000000000000000000:bucket/obj-1';
     mockClient.bulk.mockResolvedValue([{ id: goodId, rev: '1-ok' }]);

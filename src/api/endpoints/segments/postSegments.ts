@@ -224,9 +224,13 @@ const postSegments: FastifyPluginCallback = (fastify, _, next) => {
               revById.set(r.id, r.value.rev);
             }
           }
-          const retryDocs = byIdDocs(byId, conflictIds)
-            .filter((doc) => revById.has(doc._id))
-            .map((doc) => ({ ...doc, _rev: revById.get(doc._id) }));
+          // A conflicting doc with no rev row (it vanished between the write and
+          // the lookup) is retried once without a _rev rather than reported
+          // failed; if it conflicts again the real error is reported below.
+          const retryDocs = byIdDocs(byId, conflictIds).map((doc) => {
+            const rev = revById.get(doc._id);
+            return rev ? { ...doc, _rev: rev } : doc;
+          });
           if (retryDocs.length > 0) {
             record(
               retryDocs,
