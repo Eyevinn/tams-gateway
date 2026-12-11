@@ -125,6 +125,12 @@ AWS_ACCESS_KEY_ID=<RootUSer> //Set when creating OSC Minio Service
 AWS_SECRET_ACCESS_KEY=<RootPassword> //Set when creating OSC Minio Service
 ```
 
+Inside OSC, use the CouchDB instance's cluster-internal address (shown on the
+instance's page) as `DB_URL` instead of its public one, so database traffic skips
+the ingress. Keep `S3_ENDPOINT_URL` public: the gateway puts it in the download
+and upload links it hands to clients, and they reach storage from outside. The
+start-up log prints the database address with the user name and password masked.
+
 To start TAMS-Gateway
 
 ```
