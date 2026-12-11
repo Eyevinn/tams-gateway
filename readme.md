@@ -104,6 +104,16 @@ woken only by segments registered through the same process, so this assumes a
 single gateway instance (as the deletion worker does); with several pods a reader
 whose request waits on a different pod than the writer's simply times out.
 
+Live edge in memory: the gateway keeps each flow's newest 64 segments in memory
+and answers `GET /flows/{id}/segments?reverse_order=true&limit=<n>` (no
+`timerange`, no `page`, `limit` below 64) and the long-poll's "is there something
+newer" check from there, so a live reader does not wait for CouchDB's index to
+take in the writes of a busy flow. A flow's entry is filled by a normal read,
+updated by every segment registered through this process and dropped when
+segments are deleted; any other listing still goes to CouchDB. It assumes a
+single gateway instance, like the long-poll. `SEGMENT_LIVE_CACHE=false` turns it
+off (default on). The step shows as `memory` in `Server-Timing`.
+
 If you are using the couchDB and Minio services from OSC then this file will look like:
 
 ```

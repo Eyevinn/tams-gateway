@@ -41,7 +41,7 @@ let app: FastifyInstance;
 
 beforeEach(async () => {
   vi.clearAllMocks();
-  process.env.SEGMENT_LIVE_CACHE = 'true';
+  delete process.env.SEGMENT_LIVE_CACHE;
   invalidateLiveEdge('f1');
   store = [doc(1), doc(2), doc(3)];
   // find answers newest first (the live-edge read), honouring limit.
@@ -67,7 +67,7 @@ const newest = (limit: number) =>
     url: `/flows/f1/segments?reverse_order=true&limit=${limit}`
   });
 
-describe('listSegments with SEGMENT_LIVE_CACHE', () => {
+describe('listSegments live edge', () => {
   it('reads CouchDB once, then answers the newest segments from memory', async () => {
     const first = await newest(2);
     expect(first.json().map((s: { object_id: string }) => s.object_id)).toEqual(
@@ -118,8 +118,8 @@ describe('listSegments with SEGMENT_LIVE_CACHE', () => {
     expect(client.find.mock.calls.length).toBeGreaterThanOrEqual(3);
   });
 
-  it('is off without the flag', async () => {
-    delete process.env.SEGMENT_LIVE_CACHE;
+  it('is off with SEGMENT_LIVE_CACHE=false', async () => {
+    process.env.SEGMENT_LIVE_CACHE = 'false';
     await newest(2);
     await newest(2);
     expect(client.find).toHaveBeenCalledTimes(2);

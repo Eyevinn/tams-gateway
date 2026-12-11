@@ -1,4 +1,5 @@
-// Optional in-memory "live edge" for segment lookups (SEGMENT_LIVE_CACHE=true).
+// In-memory "live edge" for segment lookups. On by default; SEGMENT_LIVE_CACHE=false
+// turns it off.
 //
 // A live capture registers a segment per flow every few hundred ms, and a replay
 // reads "the newest N segments" of each flow over and over. Answering that from
@@ -34,7 +35,7 @@ const entries = new Map<string, Entry>();
 const versions = new Map<string, number>();
 
 export const liveEdgeEnabled = (): boolean =>
-  process.env.SEGMENT_LIVE_CACHE === 'true';
+  process.env.SEGMENT_LIVE_CACHE !== 'false';
 
 const versionOf = (flowId: string): number => versions.get(flowId) ?? 0;
 const bump = (flowId: string): number => {

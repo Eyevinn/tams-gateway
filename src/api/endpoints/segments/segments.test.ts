@@ -661,6 +661,8 @@ describe('listSegments', () => {
   });
 
   it('sorts descending for reverse_order=true (newest first, enables span discovery)', async () => {
+    // The plain CouchDB path; the in-memory live edge has its own tests.
+    process.env.SEGMENT_LIVE_CACHE = 'false';
     mockClient.find.mockResolvedValue({ docs: [] });
 
     const app = buildApp(listSegments);
@@ -668,6 +670,7 @@ describe('listSegments', () => {
       method: 'GET',
       url: '/flows/flow-1/segments?reverse_order=true&limit=1'
     });
+    delete process.env.SEGMENT_LIVE_CACHE;
 
     expect(res.statusCode).toBe(200);
     expect(mockClient.find.mock.calls[0][0].sort).toEqual([

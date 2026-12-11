@@ -28,7 +28,7 @@ const newestFirst = (from: number, to: number) => {
 
 describe('liveEdge', () => {
   beforeEach(() => {
-    process.env.SEGMENT_LIVE_CACHE = 'true';
+    delete process.env.SEGMENT_LIVE_CACHE;
     invalidateLiveEdge('f');
     invalidateLiveEdge('g');
   });
@@ -36,8 +36,8 @@ describe('liveEdge', () => {
     delete process.env.SEGMENT_LIVE_CACHE;
   });
 
-  it('does nothing unless the flag is on', () => {
-    delete process.env.SEGMENT_LIVE_CACHE;
+  it('does nothing when SEGMENT_LIVE_CACHE=false', () => {
+    process.env.SEGMENT_LIVE_CACHE = 'false';
     primeLiveEdge('f', liveEdgeVersion('f'), newestFirst(1, 3), CAP);
     expect(serveLiveEdge('f', 2)).toBeUndefined();
     expect(newestEnd('f')).toBeUndefined();
