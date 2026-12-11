@@ -18,7 +18,10 @@ const initServer = async () => {
     corsOrigin: config.corsOrigin,
     logLevel: config.logLevel,
     apiToken: config.apiToken,
-    enableUi: config.enableUi
+    enableUi: config.enableUi,
+    keepAliveTimeoutMs: config.keepAliveTimeoutMs,
+    requestTimeoutMs: config.requestTimeoutMs,
+    connectionTimeoutMs: config.connectionTimeoutMs
   });
 
   // Start the background deletion worker. It claims pending Flow Delete Requests

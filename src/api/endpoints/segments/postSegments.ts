@@ -6,6 +6,12 @@ import { segmentsClient } from '../../../db/client';
 import { segmentKeys } from '../../utils/timerange';
 import withCouchRetry from '../../../db/withCouchRetry';
 import notifyWebhooks from '../../utils/notifyWebhooks';
+import { notifySegments } from '../../utils/segmentNotifier';
+import { StepTimer } from '../../utils/stepTimer';
+import { drainPending, trackPending } from '../../utils/pendingWork';
+
+// Longest shutdown waits for in-flight webhook deliveries.
+const SHUTDOWN_WEBHOOK_WAIT_MS = 5000;
 
 // A single segment or an array of segments, per the TAMS spec.
 const PostSegmentsBody = Type.Union([Segment, Type.Array(Segment)]);
@@ -58,6 +64,15 @@ interface PreparedSegment {
   timerange: string;
 }
 
+const byIdDocs = (
+  byId: Map<string, PreparedSegment>,
+  ids: string[]
+): SegmentDoc[] =>
+  ids.flatMap((docId) => {
+    const p = byId.get(docId);
+    return p ? [p.doc] : [];
+  });
+
 const registrationError = (
   object_id: string,
   timerange: string | undefined,
@@ -83,10 +98,11 @@ const registrationError = (
 // had been deleted: a plain GET returns 404 for a tombstone, so the insert ran
 // without the tombstone's _rev and conflicted. This handler instead:
 //   1. computes every doc once,
-//   2. fetches the current _rev for ALL ids in one _all_docs keys request
-//      (which returns the rev even for a DELETED/tombstoned id), so an upsert or
-//      a recreate-after-delete carries the right _rev and never 409s, and
-//   3. writes every doc in one _bulk_docs request.
+//   2. writes every doc in one _bulk_docs request with no _rev (a new segment
+//      has no stored doc, so this is the whole cost on the live path), and
+//   3. for the docs that come back 409 (a re-post, or a recreate after delete),
+//      fetches their current _rev in one _all_docs keys request (which returns
+//      the rev even for a DELETED/tombstoned id) and retries just those once.
 // Per-doc bulk errors are mapped back to failed_segments so a partial failure
 // degrades to 200 exactly as before.
 //
@@ -94,6 +110,11 @@ const registrationError = (
 // failures (continuing past failures, per the spec) when some could not be
 // registered.
 const postSegments: FastifyPluginCallback = (fastify, _, next) => {
+  // Webhooks run after the reply, so close() does not wait for them: drain the
+  // pending deliveries (capped) so a SIGTERM does not lose segments_added events.
+  fastify.addHook('onClose', async () => {
+    await drainPending(SHUTDOWN_WEBHOOK_WAIT_MS);
+  });
   fastify.post<{
     Body: Static<typeof PostSegmentsBody>;
     Reply: Static<typeof FailedSegments> | undefined;
@@ -103,6 +124,8 @@ const postSegments: FastifyPluginCallback = (fastify, _, next) => {
     const body = request.body;
     const segments = Array.isArray(body) ? body : [body];
 
+    const timer = new StepTimer();
+    const registeredAt = Date.now();
     const failed: FailedSegment[] = [];
     const prepared: PreparedSegment[] = [];
 
@@ -122,7 +145,8 @@ const postSegments: FastifyPluginCallback = (fastify, _, next) => {
             _id: `${id}:${tsStart}:${segment.object_id}`,
             flow_id: id,
             ts_start: tsStart,
-            ts_end: tsEnd
+            ts_end: tsEnd,
+            registered_at: registeredAt
           }
         });
       } catch (err) {
@@ -148,49 +172,78 @@ const postSegments: FastifyPluginCallback = (fastify, _, next) => {
         for (const p of prepared) {
           byId.set(p.doc._id, p);
         }
-        const ids = [...byId.keys()];
+        // Write every doc in one _bulk_docs request WITHOUT looking up revs
+        // first. A new segment never has a stored doc: the _id is deterministic
+        // but the object_id is a fresh uuid per /storage allocation, so the
+        // common live path is a single CouchDB round-trip.
+        const outcome = new Map<string, { error?: string; reason?: string }>();
+        const record = (
+          docs: Array<{ _id: string }>,
+          results: Array<{ error?: string; reason?: string }>
+        ) =>
+          results.forEach((result, index) => {
+            // bulk preserves the order of the docs it was given.
+            outcome.set(docs[index]._id, result);
+          });
 
-        // Fetch the current revision for every id in one request. This MUST use
-        // fetchRevs (POST /_all_docs with the keys in the request body), not
-        // list({ keys }) which puts the keys in the query string: a real batch
-        // of segment ids overflows CouchDB's URL limit and the whole request
-        // fails with 414 URI Too Long (so every segment in the batch fails to
-        // register). POST /_all_docs has no such limit.
-        //
-        // _all_docs returns a row for a tombstoned id with value.deleted === true
-        // and the tombstone's rev, which we must reuse so a recreate-after-delete
-        // does not 409. A never-existed id comes back as an error row (not_found)
-        // with no value, which we skip so the doc is inserted without a _rev.
-        const existing = await withCouchRetry(() =>
-          segmentsClient.fetchRevs({ keys: ids })
+        const docs = [...byId.values()].map(({ doc }) => doc);
+        record(
+          docs,
+          await timer.time('bulk', () =>
+            withCouchRetry(() => segmentsClient.bulk({ docs }))
+          )
         );
 
-        const revById = new Map<string, string>();
-        for (const row of existing.rows) {
-          // fetchRevs rows are a union of found rows ({ id, value.rev }, with
-          // value.deleted on a tombstone) and not_found rows ({ key, error });
-          // narrow both off one cast and keep only rows that carry a rev.
-          const r = row as { id?: string; value?: { rev?: string } };
-          if (r.id && r.value?.rev) {
-            revById.set(r.id, r.value.rev);
+        // A doc that already exists (a re-post of the same segment, or a
+        // recreate after delete) comes back as a 409 conflict. Only for those,
+        // fetch the current rev and retry once, so a re-post still upserts.
+        //
+        // This MUST use fetchRevs (POST /_all_docs with the keys in the request
+        // body), not list({ keys }) which puts the keys in the query string: a
+        // real batch of segment ids overflows CouchDB's URL limit (414).
+        // _all_docs returns a row for a tombstoned id with value.deleted ===
+        // true and the tombstone's rev, which we reuse so a recreate-after-
+        // delete does not 409 again. A never-existed id comes back as an error
+        // row (not_found) with no value and is not retried.
+        const conflictIds = docs
+          .filter(({ _id }) => outcome.get(_id)?.error === 'conflict')
+          .map(({ _id }) => _id);
+        if (conflictIds.length > 0) {
+          const existing = await timer.time('revs', () =>
+            withCouchRetry(() =>
+              segmentsClient.fetchRevs({ keys: conflictIds })
+            )
+          );
+          const revById = new Map<string, string>();
+          for (const row of existing.rows) {
+            // fetchRevs rows are a union of found rows ({ id, value.rev }, with
+            // value.deleted on a tombstone) and not_found rows ({ key, error });
+            // narrow both off one cast and keep only rows that carry a rev.
+            const r = row as { id?: string; value?: { rev?: string } };
+            if (r.id && r.value?.rev) {
+              revById.set(r.id, r.value.rev);
+            }
+          }
+          // A conflicting doc with no rev row (it vanished between the write and
+          // the lookup) is retried once without a _rev rather than reported
+          // failed; if it conflicts again the real error is reported below.
+          const retryDocs = byIdDocs(byId, conflictIds).map((doc) => {
+            const rev = revById.get(doc._id);
+            return rev ? { ...doc, _rev: rev } : doc;
+          });
+          if (retryDocs.length > 0) {
+            record(
+              retryDocs,
+              await timer.time('bulk', () =>
+                withCouchRetry(() => segmentsClient.bulk({ docs: retryDocs }))
+              )
+            );
           }
         }
 
-        const docs = [...byId.values()].map(({ doc }) => {
-          const rev = revById.get(doc._id);
-          return rev ? { ...doc, _rev: rev } : doc;
-        });
-
-        const results = await withCouchRetry(() =>
-          segmentsClient.bulk({ docs })
-        );
-
-        // Map each per-doc result back to its prepared segment by index: bulk
-        // preserves the order of the docs it was given.
-        results.forEach((result, index) => {
-          const p = docs[index];
-          const source = byId.get(p._id);
-          if (!source) return;
+        for (const [docId, source] of byId) {
+          const result = outcome.get(docId);
+          if (!result) continue;
           if (result.error) {
             failed.push(
               registrationError(
@@ -202,7 +255,7 @@ const postSegments: FastifyPluginCallback = (fastify, _, next) => {
           } else {
             registered.push(source.segment);
           }
-        });
+        }
       } catch (err) {
         // The bulk fetch or write failed as a whole (e.g. CouchDB unreachable
         // after retries). Every prepared segment in the batch failed.
@@ -213,20 +266,56 @@ const postSegments: FastifyPluginCallback = (fastify, _, next) => {
       }
     }
 
-    // Emit the segments-added notification for the segments that registered
-    // (never throws). Skip when none succeeded.
-    if (registered.length > 0) {
-      await notifyWebhooks(
-        'flows/segments_added',
-        { flow_id: id, segments: registered },
-        { flowId: id }
+    const logTiming = () =>
+      request.log.info(
+        {
+          flowId: id,
+          segments: segments.length,
+          failed: failed.length,
+          timingMs: timer.fields()
+        },
+        'segment registration timing'
       );
-    }
 
+    // Wake long-polling readers of this flow (GET ...?wait_ms=) now that the
+    // segments are stored, before the reply so they do not wait on it.
+    if (registered.length > 0) notifySegments(id);
+
+    // Steps measured so far go out as Server-Timing; the webhook step runs after
+    // the reply, so it is only in the log line below.
+    const serverTiming = timer.header();
+    if (serverTiming) reply.header('Server-Timing', serverTiming);
+
+    // Reply first: webhook delivery must not delay the response. notifyWebhooks
+    // never throws; the catch is a last guard against an unhandled rejection.
     if (failed.length > 0) {
       reply.code(200).send({ failed_segments: failed });
     } else {
       reply.code(201).send(undefined);
+    }
+
+    // Emit the segments-added notification for the segments that registered,
+    // after the reply has been sent. Skip when none succeeded.
+    if (registered.length > 0) {
+      trackPending(
+        timer
+          .time('webhooks', () =>
+            notifyWebhooks(
+              'flows/segments_added',
+              { flow_id: id, segments: registered },
+              { flowId: id }
+            )
+          )
+          .catch((err) => {
+            request.log.error(
+              { err },
+              'segments_added webhook notification failed'
+            );
+          })
+          .finally(() => logTiming())
+      );
+    } else {
+      logTiming();
     }
   });
   next();

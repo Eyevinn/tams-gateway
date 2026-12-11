@@ -19,7 +19,8 @@ vi.mock('../../utils/createS3URL', () => ({
   default: vi.fn(async () => 'https://s3.example/signed')
 }));
 
-import { segmentsClient } from '../../../db/client';
+import { segmentsClient, webhooksClient } from '../../../db/client';
+import { invalidateWebhookCache } from '../../utils/notifyWebhooks';
 import postSegments from './postSegments';
 import listSegments from './listSegments';
 
@@ -92,9 +93,104 @@ beforeEach(() => {
 });
 
 describe('postSegments', () => {
+  it('replies without waiting for a slow webhook', async () => {
+    invalidateWebhookCache();
+    const find = webhooksClient.find as unknown as Mock;
+    find.mockResolvedValueOnce({
+      docs: [
+        {
+          id: 'wh-1',
+          url: 'https://hook.example.com/x',
+          events: ['flows/segments_added'],
+          status: 'started'
+        }
+      ]
+    });
+    // The subscriber answers only when told; the POST must complete before.
+    let answer!: () => void;
+    const fetchMock = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          answer = () => resolve({ ok: true, status: 200 });
+        })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const id = 'flow-1:00000000000000000000:bucket/obj-1';
+      mockClient.bulk.mockResolvedValue([{ id, rev: '1-new' }]);
+      const app = buildApp(postSegments);
+      const res = await app.inject({
+        method: 'POST',
+        url: '/flows/flow-1/segments',
+        payload: { object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' }
+      });
+      expect(res.statusCode).toBe(201);
+      // Delivery was still started, just not awaited.
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+      // Let the delivery finish so close() (which now drains it) returns.
+      answer();
+      await app.close();
+    } finally {
+      vi.unstubAllGlobals();
+      invalidateWebhookCache();
+    }
+  });
+
+  it('shutdown waits for an in-flight webhook delivery', async () => {
+    invalidateWebhookCache();
+    const find = webhooksClient.find as unknown as Mock;
+    find.mockResolvedValueOnce({
+      docs: [
+        {
+          id: 'wh-1',
+          url: 'https://hook.example.com/x',
+          events: ['flows/segments_added'],
+          status: 'started'
+        }
+      ]
+    });
+    let finish!: () => void;
+    let delivered = false;
+    const fetchMock = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          finish = () => {
+            delivered = true;
+            resolve({ ok: true, status: 200 });
+          };
+        })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const id = 'flow-1:00000000000000000000:bucket/obj-1';
+      mockClient.bulk.mockResolvedValue([{ id, rev: '1-new' }]);
+      const app = buildApp(postSegments);
+      const res = await app.inject({
+        method: 'POST',
+        url: '/flows/flow-1/segments',
+        payload: { object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' }
+      });
+      expect(res.statusCode).toBe(201);
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+      let closed = false;
+      const closing = app.close().then(() => {
+        closed = true;
+      });
+      await new Promise((r) => setTimeout(r, 50));
+      // close() is still waiting for the delivery.
+      expect(closed).toBe(false);
+      finish();
+      await closing;
+      expect(delivered).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+      invalidateWebhookCache();
+    }
+  });
+
   it('upserts a new segment with derived flow_id and keys', async () => {
     const id = 'flow-1:00000000000000000000:bucket/obj-1';
-    mockClient.fetchRevs.mockResolvedValue(allDocsResponse([id]));
     mockClient.bulk.mockResolvedValue([{ id, rev: '1-new' }]);
 
     const app = buildApp(postSegments);
@@ -105,7 +201,8 @@ describe('postSegments', () => {
     });
 
     expect(res.statusCode).toBe(201);
-    // One bulk write, not a per-segment insert loop.
+    // One bulk write and no rev lookup, not a per-segment insert loop.
+    expect(mockClient.fetchRevs).not.toHaveBeenCalled();
     expect(mockClient.bulk).toHaveBeenCalledTimes(1);
     expect(mockClient.insert).not.toHaveBeenCalled();
     const docs = mockClient.bulk.mock.calls[0][0].docs;
@@ -123,10 +220,14 @@ describe('postSegments', () => {
 
   it('reuses the revision when the segment already exists (re-post upserts)', async () => {
     const id = 'flow-1:00000000000000000000:bucket/obj-1';
+    mockClient.bulk
+      .mockResolvedValueOnce([
+        { id, error: 'conflict', reason: 'Document update conflict.' }
+      ])
+      .mockResolvedValueOnce([{ id, rev: '3-def' }]);
     mockClient.fetchRevs.mockResolvedValue(
       allDocsResponse([id], { [id]: { rev: '2-abc' } })
     );
-    mockClient.bulk.mockResolvedValue([{ id, rev: '3-def' }]);
 
     const app = buildApp(postSegments);
     const res = await app.inject({
@@ -136,9 +237,13 @@ describe('postSegments', () => {
     });
 
     expect(res.statusCode).toBe(201);
-    // The current rev from _all_docs is carried into the bulk doc so the
-    // re-post upserts rather than conflicting.
-    expect(mockClient.bulk.mock.calls[0][0].docs[0]._rev).toBe('2-abc');
+    // The first write conflicts; the current rev is fetched for that doc only
+    // and carried into one retry, so the re-post upserts as before.
+    expect(mockClient.bulk).toHaveBeenCalledTimes(2);
+    expect(mockClient.bulk.mock.calls[0][0].docs[0]._rev).toBeUndefined();
+    expect(mockClient.fetchRevs).toHaveBeenCalledTimes(1);
+    expect(mockClient.fetchRevs.mock.calls[0][0].keys).toEqual([id]);
+    expect(mockClient.bulk.mock.calls[1][0].docs[0]._rev).toBe('2-abc');
     await app.close();
   });
 
@@ -147,10 +252,14 @@ describe('postSegments', () => {
     // _all_docs returns the tombstone row for a deleted id: value carries the
     // rev and deleted: true. A plain GET would have 404'd, dropping the rev and
     // forcing a conflict on insert.
+    mockClient.bulk
+      .mockResolvedValueOnce([
+        { id, error: 'conflict', reason: 'Document update conflict.' }
+      ])
+      .mockResolvedValueOnce([{ id, rev: '6-recreated' }]);
     mockClient.fetchRevs.mockResolvedValue(
       allDocsResponse([id], { [id]: { rev: '5-deleted', deleted: true } })
     );
-    mockClient.bulk.mockResolvedValue([{ id, rev: '6-recreated' }]);
 
     const app = buildApp(postSegments);
     const res = await app.inject({
@@ -161,7 +270,24 @@ describe('postSegments', () => {
 
     expect(res.statusCode).toBe(201);
     // The tombstone rev is carried so CouchDB resurrects the doc instead of 409.
-    expect(mockClient.bulk.mock.calls[0][0].docs[0]._rev).toBe('5-deleted');
+    expect(mockClient.bulk.mock.calls[1][0].docs[0]._rev).toBe('5-deleted');
+    await app.close();
+  });
+
+  it('stores a registered_at write time and reports Server-Timing', async () => {
+    const before = Date.now();
+    mockClient.bulk.mockImplementation(async ({ docs }) => bulkOk(docs));
+    const app = buildApp(postSegments);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/segments',
+      payload: { object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' }
+    });
+    expect(res.statusCode).toBe(201);
+    const doc = mockClient.bulk.mock.calls[0][0].docs[0];
+    expect(doc.registered_at).toBeGreaterThanOrEqual(before);
+    expect(doc.registered_at).toBeLessThanOrEqual(Date.now());
+    expect(res.headers['server-timing']).toMatch(/^bulk;dur=\d/);
     await app.close();
   });
 
@@ -184,7 +310,6 @@ describe('postSegments', () => {
       'flow-1:00000000000000000000:bucket/obj-1',
       'flow-1:00000000010000000000:bucket/obj-2'
     ];
-    mockClient.fetchRevs.mockResolvedValue(allDocsResponse(ids));
     mockClient.bulk.mockImplementation(async ({ docs }) => bulkOk(docs));
 
     const app = buildApp(postSegments);
@@ -199,10 +324,15 @@ describe('postSegments', () => {
 
     expect(res.statusCode).toBe(201);
     expect(res.body).toBe('');
-    // Two segments, still exactly one round-trip each for read and write.
-    expect(mockClient.fetchRevs).toHaveBeenCalledTimes(1);
+    // Fresh segments: exactly one CouchDB call, no rev lookup.
+    expect(mockClient.fetchRevs).not.toHaveBeenCalled();
     expect(mockClient.bulk).toHaveBeenCalledTimes(1);
-    expect(mockClient.fetchRevs.mock.calls[0][0].keys).toEqual(ids);
+    expect(mockClient.get).not.toHaveBeenCalled();
+    expect(mockClient.insert).not.toHaveBeenCalled();
+    expect(mockClient.find).not.toHaveBeenCalled();
+    expect(
+      mockClient.bulk.mock.calls[0][0].docs.map((d: { _id: string }) => d._id)
+    ).toEqual(ids);
     expect(mockClient.bulk.mock.calls[0][0].docs).toHaveLength(2);
     await app.close();
   });
@@ -212,13 +342,20 @@ describe('postSegments', () => {
       'flow-1:00000000000000000000:bucket/obj-1',
       'flow-1:00000000010000000000:bucket/obj-2'
     ];
-    mockClient.fetchRevs.mockResolvedValue(allDocsResponse(ids));
     // First doc conflicts, second succeeds. Per-doc bulk errors map to
     // failed_segments while the batch as a whole still resolves.
-    mockClient.bulk.mockResolvedValue([
-      { id: ids[0], error: 'conflict', reason: 'Document update conflict.' },
-      { id: ids[1], rev: '1-ok' }
-    ]);
+    mockClient.bulk
+      .mockResolvedValueOnce([
+        { id: ids[0], error: 'conflict', reason: 'Document update conflict.' },
+        { id: ids[1], rev: '1-ok' }
+      ])
+      // The conflicting doc is retried once; it conflicts again and fails.
+      .mockResolvedValueOnce([
+        { id: ids[0], error: 'conflict', reason: 'Document update conflict.' }
+      ]);
+    mockClient.fetchRevs.mockResolvedValue(
+      allDocsResponse([ids[0]], { [ids[0]]: { rev: '2-abc' } })
+    );
 
     const app = buildApp(postSegments);
     const res = await app.inject({
@@ -237,12 +374,61 @@ describe('postSegments', () => {
     expect(body.failed_segments[0].error.summary).toBe(
       'Document update conflict.'
     );
+    // Only the conflicting doc was looked up and retried.
+    expect(mockClient.fetchRevs.mock.calls[0][0].keys).toEqual([ids[0]]);
+    expect(mockClient.bulk).toHaveBeenCalledTimes(2);
+    expect(mockClient.bulk.mock.calls[1][0].docs).toHaveLength(1);
+    await app.close();
+  });
+
+  it('retries a conflicting doc once without a rev when no rev row exists', async () => {
+    const id = 'flow-1:00000000000000000000:bucket/obj-1';
+    mockClient.bulk
+      .mockResolvedValueOnce([
+        { id, error: 'conflict', reason: 'Document update conflict.' }
+      ])
+      .mockResolvedValueOnce([{ id, rev: '1-new' }]);
+    // The doc vanished between the write and the rev lookup: not_found row.
+    mockClient.fetchRevs.mockResolvedValue(allDocsResponse([id]));
+
+    const app = buildApp(postSegments);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/segments',
+      payload: { object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' }
+    });
+    expect(res.statusCode).toBe(201);
+    expect(mockClient.bulk).toHaveBeenCalledTimes(2);
+    expect(mockClient.bulk.mock.calls[1][0].docs[0]._rev).toBeUndefined();
+    await app.close();
+  });
+
+  it('reports the real error when the rev-less retry still conflicts', async () => {
+    const id = 'flow-1:00000000000000000000:bucket/obj-1';
+    const conflict = [
+      { id, error: 'conflict', reason: 'Document update conflict.' }
+    ];
+    mockClient.bulk
+      .mockResolvedValueOnce(conflict)
+      .mockResolvedValueOnce(conflict);
+    mockClient.fetchRevs.mockResolvedValue(allDocsResponse([id]));
+
+    const app = buildApp(postSegments);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/segments',
+      payload: { object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' }
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().failed_segments[0].error.summary).toBe(
+      'Document update conflict.'
+    );
+    expect(mockClient.bulk).toHaveBeenCalledTimes(2);
     await app.close();
   });
 
   it('fails only the bad timerange and bulk-writes the rest', async () => {
     const goodId = 'flow-1:00000000000000000000:bucket/obj-1';
-    mockClient.fetchRevs.mockResolvedValue(allDocsResponse([goodId]));
     mockClient.bulk.mockResolvedValue([{ id: goodId, rev: '1-ok' }]);
 
     const app = buildApp(postSegments);
@@ -272,8 +458,6 @@ describe('postSegments', () => {
   });
 
   it('fails the whole batch with 200 when the bulk write throws after retries', async () => {
-    const id = 'flow-1:00000000000000000000:bucket/obj-1';
-    mockClient.fetchRevs.mockResolvedValue(allDocsResponse([id]));
     mockClient.bulk.mockRejectedValue(new Error('service unavailable'));
 
     const app = buildApp(postSegments);
@@ -317,6 +501,29 @@ describe('listSegments', () => {
 
     const body = res.json();
     expect(body[0].get_urls[0].url).toBe('https://s3.example/signed');
+    await app.close();
+  });
+
+  it('reports step timings and never exposes registered_at', async () => {
+    mockWindowFind({
+      docs: [
+        {
+          object_id: 'bucket/obj-1',
+          timerange: '[0:0_10:0)',
+          registered_at: Date.now() - 50
+        }
+      ]
+    });
+    const app = buildApp(listSegments);
+    const res = await app.inject({
+      method: 'GET',
+      url: '/flows/flow-1/segments?timerange=[5:0_15:0)'
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.headers['server-timing']).toMatch(
+      /^window;dur=[\d.]+, find;dur=[\d.]+, sign;dur=[\d.]+$/
+    );
+    expect(JSON.stringify(res.json())).not.toContain('registered_at');
     await app.close();
   });
 

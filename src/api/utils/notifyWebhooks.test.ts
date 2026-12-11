@@ -13,13 +13,15 @@ vi.mock('../../db/client', () => ({
 }));
 
 import { webhooksClient } from '../../db/client';
-import notifyWebhooks from './notifyWebhooks';
+import notifyWebhooks, { invalidateWebhookCache } from './notifyWebhooks';
 
 const find = (webhooksClient as unknown as { find: Mock }).find;
 let fetchMock: Mock;
 
 beforeEach(() => {
   vi.clearAllMocks();
+  invalidateWebhookCache();
+  delete process.env.WEBHOOK_CACHE_TTL_MS;
   fetchMock = vi.fn(async () => ({ ok: true, status: 200 }));
   vi.stubGlobal('fetch', fetchMock);
 });
@@ -129,5 +131,69 @@ describe('notifyWebhooks', () => {
         { flowId: 'f-1' }
       )
     ).resolves.toBeUndefined();
+  });
+});
+
+describe('notifyWebhooks webhook list cache', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('queries the database once for repeated events within the TTL', async () => {
+    find.mockResolvedValue({ docs: [webhook()] });
+    await notifyWebhooks('flows/created', {});
+    await notifyWebhooks('flows/created', {});
+    await notifyWebhooks('flows/created', {});
+    expect(find).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('shares one query between concurrent events', async () => {
+    find.mockResolvedValue({ docs: [webhook()] });
+    await Promise.all([
+      notifyWebhooks('flows/created', {}),
+      notifyWebhooks('flows/created', {})
+    ]);
+    expect(find).toHaveBeenCalledTimes(1);
+  });
+
+  it('re-reads the list once the TTL has expired (default 5 s)', async () => {
+    vi.useFakeTimers();
+    find.mockResolvedValue({ docs: [webhook()] });
+    await notifyWebhooks('flows/created', {});
+    vi.advanceTimersByTime(4900);
+    await notifyWebhooks('flows/created', {});
+    expect(find).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(200);
+    await notifyWebhooks('flows/created', {});
+    expect(find).toHaveBeenCalledTimes(2);
+  });
+
+  it('honours WEBHOOK_CACHE_TTL_MS, and 0 disables the cache', async () => {
+    process.env.WEBHOOK_CACHE_TTL_MS = '0';
+    find.mockResolvedValue({ docs: [webhook()] });
+    await notifyWebhooks('flows/created', {});
+    await notifyWebhooks('flows/created', {});
+    expect(find).toHaveBeenCalledTimes(2);
+  });
+
+  it('invalidateWebhookCache forces the next event to re-read the list', async () => {
+    find.mockResolvedValue({ docs: [] });
+    await notifyWebhooks('flows/created', {});
+    expect(fetchMock).not.toHaveBeenCalled();
+    find.mockResolvedValue({ docs: [webhook()] });
+    await notifyWebhooks('flows/created', {});
+    expect(fetchMock).not.toHaveBeenCalled(); // still cached
+    invalidateWebhookCache();
+    await notifyWebhooks('flows/created', {});
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not cache a failed lookup', async () => {
+    find.mockRejectedValueOnce(new Error('db down'));
+    await expect(notifyWebhooks('flows/created', {})).resolves.toBeUndefined();
+    find.mockResolvedValue({ docs: [webhook()] });
+    await notifyWebhooks('flows/created', {});
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

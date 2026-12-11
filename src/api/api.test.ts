@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import api from './api';
+import api, { resolveServerTimeouts } from './api';
 
 describe('api', () => {
   it('lists the available root paths', async () => {
@@ -58,5 +58,27 @@ describe('api', () => {
     expect(response.statusCode).toBe(200);
     expect(response.body).toBe('');
     await server.close();
+  });
+});
+
+describe('HTTP server timeouts', () => {
+  it('defaults keep-alive to 65 s with headersTimeout above it', () => {
+    const t = resolveServerTimeouts({ title: 't' });
+    expect(t.keepAliveTimeout).toBe(65000);
+    expect(t.headersTimeout).toBeGreaterThan(t.keepAliveTimeout);
+    expect(t.requestTimeout).toBeGreaterThanOrEqual(t.headersTimeout);
+    const server = api({ title: 't' });
+    expect(server.server.keepAliveTimeout).toBe(65000);
+    expect(server.server.headersTimeout).toBe(t.headersTimeout);
+  });
+
+  it('keeps headersTimeout above a larger configured keep-alive', () => {
+    const t = resolveServerTimeouts({
+      title: 't',
+      keepAliveTimeoutMs: 120000,
+      requestTimeoutMs: 1000
+    });
+    expect(t.headersTimeout).toBeGreaterThan(120000);
+    expect(t.requestTimeout).toBeGreaterThanOrEqual(t.headersTimeout);
   });
 });

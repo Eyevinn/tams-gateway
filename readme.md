@@ -77,6 +77,33 @@ a flow live), `LIVE_WINDOW_SEC` (default `300`, span in seconds of the live
 HLS playlist DVR window ending at the live edge) and `WEBHOOK_TIMEOUT_MS` (default
 `5000`, per-webhook delivery timeout in milliseconds for outbound event POSTs).
 
+HTTP server timeouts (milliseconds): `KEEP_ALIVE_TIMEOUT_MS` (default `65000`,
+how long an idle keep-alive connection is held open; Node's own default of 5 s is
+shorter than typical ingress idle timeouts, which makes clients reuse sockets the
+gateway has already closed), `REQUEST_TIMEOUT_MS` (default `300000`, time allowed
+to receive a whole request, `0` disables) and `CONNECTION_TIMEOUT_MS` (default
+`0`, socket inactivity timeout, `0` disables). The gateway keeps Node's
+`headersTimeout` above `KEEP_ALIVE_TIMEOUT_MS` as Node requires.
+
+Long-poll for new segments (gateway extension, not part of the TAMS spec):
+`GET /flows/{id}/segments?wait_ms=<ms>&newer_than=<sec>:<nanosec>` answers like
+a plain listing, but when the flow has no segment ending after `newer_than` (a
+TAI timestamp, the format used in timeranges) it holds the request until a
+segment is registered for that flow or `wait_ms` elapses, so a live reader sees a
+new segment the moment it is registered instead of up to one poll interval later.
+On timeout it answers with the current result. Without both parameters, or when
+something newer already exists, it answers immediately. Example:
+`GET /flows/<flow-id>/segments?timerange=[1700000000:0_&wait_ms=20000&newer_than=1700000012:0`.
+Settings: `LONG_POLL_MAX_WAIT_MS` (default `25000`, a larger `wait_ms` is clamped
+to it; keep it below your ingress idle timeout and `KEEP_ALIVE_TIMEOUT_MS`, `0`
+disables the feature), `LONG_POLL_MAX_WAITERS` (default `1000`, requests held at
+once) and `LONG_POLL_MAX_WAITERS_PER_FLOW` (default `200`). A request over a cap
+is answered immediately as if `wait_ms` was absent. The held time is reported as
+`held` in `Server-Timing` and the timing log. Held requests live in memory and are
+woken only by segments registered through the same process, so this assumes a
+single gateway instance (as the deletion worker does); with several pods a reader
+whose request waits on a different pod than the writer's simply times out.
+
 If you are using the couchDB and Minio services from OSC then this file will look like:
 
 ```
@@ -198,8 +225,24 @@ any `GET`. Whether webhooks are supported is advertised in
 
 Delivery is best-effort with a per-webhook timeout (`WEBHOOK_TIMEOUT_MS`); a slow
 or failing subscriber never blocks or fails the API request that triggered the
-event. As a basic SSRF mitigation, delivery to non-HTTP(S) URLs and the cloud
+event. `flows/segments_added` is sent after the segment POST has been answered.
+The list of active webhooks is cached in memory for `WEBHOOK_CACHE_TTL_MS`
+(default `5000`, `0` disables the cache) and the cache is cleared whenever a
+webhook is created, updated or deleted through the API; a change made by another
+gateway instance or directly in the database takes effect within the TTL. As a
+basic SSRF mitigation, delivery to non-HTTP(S) URLs and the cloud
 metadata address is refused.
+
+## Request timing
+
+`POST /flows/{id}/segments` and `GET /flows/{id}/segments` report where the time
+went in a `Server-Timing` response header and in one structured log line per
+request (`timingMs`). Steps: `bulk` and `revs` (rev lookup, only on a re-post) for
+POST, `window`, `find` and `sign` for GET. The POST log line also carries
+`webhooks`, which runs after the reply. Each registered segment document stores a
+`registered_at` epoch-millisecond write time (internal, never returned by the
+API); the GET log line reports `newestSegmentAgeMs`, the age of the newest
+returned segment, to measure how soon a segment becomes visible.
 
 ## Inspector UI
 
