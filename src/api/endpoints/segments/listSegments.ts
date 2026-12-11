@@ -20,6 +20,14 @@ import {
 import httpError from '../../utils/http-error';
 import { StepTimer } from '../../utils/stepTimer';
 import { hold, releaseAll } from '../../utils/segmentNotifier';
+import {
+  CAP,
+  liveEdgeEnabled,
+  liveEdgeVersion,
+  newestEnd,
+  primeLiveEdge,
+  serveLiveEdge
+} from '../../utils/liveEdge';
 
 const SegmentsArray = Type.Array(Segment);
 
@@ -151,16 +159,22 @@ const listSegments: FastifyPluginCallback = (fastify, _, next) => {
       const held = hold(id, wait_ms, closed.signal);
       if (held) {
         try {
-          const newest = await timer.time('newest', () =>
-            segmentsClient.find({
-              selector: { flow_id: id },
-              sort: [{ flow_id: 'desc' }, { ts_start: 'desc' }],
-              fields: ['ts_end'],
-              limit: 1
-            })
-          );
-          const hasNewer =
-            newest.docs.length > 0 && newest.docs[0].ts_end > newerThanKey;
+          const cachedEnd = newestEnd(id);
+          let newestKey: string | null;
+          if (cachedEnd !== undefined) {
+            newestKey = cachedEnd;
+          } else {
+            const newest = await timer.time('newest', () =>
+              segmentsClient.find({
+                selector: { flow_id: id },
+                sort: [{ flow_id: 'desc' }, { ts_start: 'desc' }],
+                fields: ['ts_end'],
+                limit: 1
+              })
+            );
+            newestKey = newest.docs.length > 0 ? newest.docs[0].ts_end : null;
+          }
+          const hasNewer = newestKey !== null && newestKey > newerThanKey;
           if (hasNewer) {
             held.release();
           } else {
@@ -230,15 +244,41 @@ const listSegments: FastifyPluginCallback = (fastify, _, next) => {
     const max = limit ?? DEFAULT_LIMIT;
     // Fetch one extra row to detect a following page without a second query.
     // A window that no segment ends after cannot hold any, so skip the query.
-    const result = windowStart.empty
-      ? { docs: [] as Array<Static<typeof DBSegment>> }
-      : await timer.time('find', () =>
-          segmentsClient.find({
-            selector,
-            sort: [{ flow_id: dir }, { ts_start: dir }],
-            limit: max + 1
-          })
-        );
+    // The live edge (newest segments, no window, no page) can come from memory.
+    const liveEdge =
+      liveEdgeEnabled() &&
+      Boolean(reverse_order) &&
+      !timerange &&
+      !page &&
+      max + 1 <= CAP;
+    const fromMemory = liveEdge ? serveLiveEdge(id, max + 1) : undefined;
+    let result: { docs: Array<Static<typeof DBSegment>> };
+    if (windowStart.empty) {
+      result = { docs: [] };
+    } else if (fromMemory) {
+      timer.add('memory', 0);
+      result = { docs: fromMemory };
+    } else if (liveEdge) {
+      // Read CAP rows so the flow's entry can be primed, answer from them.
+      const version = liveEdgeVersion(id);
+      const read = await timer.time('find', () =>
+        segmentsClient.find({
+          selector,
+          sort: [{ flow_id: dir }, { ts_start: dir }],
+          limit: CAP
+        })
+      );
+      primeLiveEdge(id, version, read.docs, CAP);
+      result = { docs: read.docs.slice(0, max + 1) };
+    } else {
+      result = await timer.time('find', () =>
+        segmentsClient.find({
+          selector,
+          sort: [{ flow_id: dir }, { ts_start: dir }],
+          limit: max + 1
+        })
+      );
+    }
 
     const hasMore = result.docs.length > max;
     const pageDocs = hasMore ? result.docs.slice(0, max) : result.docs;

@@ -6,6 +6,7 @@ import { segmentsClient } from '../../../db/client';
 import { segmentKeys } from '../../utils/timerange';
 import withCouchRetry from '../../../db/withCouchRetry';
 import notifyWebhooks from '../../utils/notifyWebhooks';
+import { recordSegments } from '../../utils/liveEdge';
 import { notifySegments } from '../../utils/segmentNotifier';
 import { StepTimer } from '../../utils/stepTimer';
 import { drainPending, trackPending } from '../../utils/pendingWork';
@@ -162,6 +163,7 @@ const postSegments: FastifyPluginCallback = (fastify, _, next) => {
 
     // Successfully registered segments, emitted in the flows/segments_added event.
     const registered: Static<typeof Segment>[] = [];
+    const storedDocs: Static<typeof DBSegment>[] = [];
 
     if (prepared.length > 0) {
       try {
@@ -254,6 +256,7 @@ const postSegments: FastifyPluginCallback = (fastify, _, next) => {
             );
           } else {
             registered.push(source.segment);
+            storedDocs.push(source.doc);
           }
         }
       } catch (err) {
@@ -279,7 +282,10 @@ const postSegments: FastifyPluginCallback = (fastify, _, next) => {
 
     // Wake long-polling readers of this flow (GET ...?wait_ms=) now that the
     // segments are stored, before the reply so they do not wait on it.
-    if (registered.length > 0) notifySegments(id);
+    if (registered.length > 0) {
+      recordSegments(id, storedDocs);
+      notifySegments(id);
+    }
 
     // Steps measured so far go out as Server-Timing; the webhook step runs after
     // the reply, so it is only in the log line below.
