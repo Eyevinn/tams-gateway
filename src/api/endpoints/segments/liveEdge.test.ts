@@ -21,6 +21,11 @@ vi.mock('../../utils/createS3URL', () => ({
 
 import { segmentsClient } from '../../../db/client';
 import { invalidateLiveEdge } from '../../utils/liveEdge';
+import {
+  InMemoryFeedSource,
+  startSegmentFeed,
+  stopSegmentFeed
+} from '../../utils/segmentFeed';
 import postSegments from './postSegments';
 import listSegments from './listSegments';
 
@@ -58,6 +63,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   delete process.env.SEGMENT_LIVE_CACHE;
+  stopSegmentFeed();
   await app.close();
 });
 
@@ -116,6 +122,21 @@ describe('listSegments live edge', () => {
     });
     await newest(500);
     expect(client.find.mock.calls.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it('bypasses the live edge and reads CouchDB when the feed is unavailable', async () => {
+    // A first read primes the flow's live edge entry.
+    await newest(2);
+    expect(client.find).toHaveBeenCalledTimes(1);
+    // The changes feed is not connected: this instance may have missed another
+    // instance's writes, so the next newest read must not trust the cache.
+    startSegmentFeed(new InMemoryFeedSource(false));
+    const res = await newest(2);
+    expect(res.json().map((s: { object_id: string }) => s.object_id)).toEqual([
+      'obj-3',
+      'obj-2'
+    ]);
+    expect(client.find).toHaveBeenCalledTimes(2);
   });
 
   it('is off with SEGMENT_LIVE_CACHE=false', async () => {
