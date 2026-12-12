@@ -29,8 +29,10 @@ const ui: FastifyPluginCallback = (fastify, _, next) => {
     // assets must never go stale in the browser. "no-cache" forces revalidation;
     // the ETag still yields cheap 304s when the bytes are unchanged.
     cacheControl: false,
-    setHeaders: function (res) {
-      res.setHeader('Cache-Control', 'no-cache');
+    // @fastify/static v10 passes a FastifyReply to setHeaders (v9 passed the
+    // raw http.ServerResponse), so use reply.header(), not res.setHeader().
+    setHeaders: function (reply) {
+      reply.header('Cache-Control', 'no-cache');
     }
   });
 
