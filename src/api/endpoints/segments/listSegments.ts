@@ -51,8 +51,13 @@ const opts = {
         reverse_order: { type: 'boolean', default: false },
         // Opaque paging cursor (trait_resource_paged_key): the ts_start key of
         // the first segment of the requested page, as returned in a prior
-        // response's X-Paging-NextKey / Link header.
-        page: { type: 'string' },
+        // response's X-Paging-NextKey / Link header. Every cursor the gateway
+        // issues is a 20-digit zero-padded nanosecond key (toKey in
+        // ../../utils/timerange), so reject anything else with 400 rather than
+        // merge an arbitrary string into the ts_start Mango selector: a value
+        // ordered differently by JS and CouchDB can contradict the timerange
+        // bound and make CouchDB drop the index and scan every segment (#139).
+        page: { type: 'string', pattern: '^[0-9]{20}$' },
         // Long-poll extension, see the route description.
         wait_ms: { type: 'integer', minimum: 0 },
         newer_than: { type: 'string' }
