@@ -5,11 +5,16 @@ import { TypeBoxTypeProvider } from '@fastify/type-provider-typebox';
 vi.mock('../../utils/createS3URL', () => ({
   __esModule: true,
   default: vi.fn(
-    async (_method: string, key?: string) => `https://s3.example/${key}`
+    async (
+      _method: string,
+      key?: string,
+      _options?: { expiresIn?: number; signingDate?: Date }
+    ) => `https://s3.example/${key}`
   )
 }));
 
 import postStorage from './postStorage';
+import createS3URL from '../../utils/createS3URL';
 
 const build = (): FastifyInstance => {
   const app = fastify().withTypeProvider<TypeBoxTypeProvider>();
@@ -20,9 +25,14 @@ const build = (): FastifyInstance => {
 describe('postStorage', () => {
   let saved: string | undefined;
 
+  let savedTtl: string | undefined;
+
   beforeEach(() => {
     saved = process.env.S3_BUCKET;
+    savedTtl = process.env.S3_PUT_URL_TTL;
     process.env.S3_BUCKET = 'tams-bucket';
+    delete process.env.S3_PUT_URL_TTL;
+    vi.mocked(createS3URL).mockClear();
   });
 
   afterEach(() => {
@@ -30,6 +40,11 @@ describe('postStorage', () => {
       delete process.env.S3_BUCKET;
     } else {
       process.env.S3_BUCKET = saved;
+    }
+    if (savedTtl === undefined) {
+      delete process.env.S3_PUT_URL_TTL;
+    } else {
+      process.env.S3_PUT_URL_TTL = savedTtl;
     }
   });
 
@@ -103,6 +118,35 @@ describe('postStorage', () => {
     // Bare `<bucket>/<uuid>`, no trailing extension.
     expect(objectId.startsWith('tams-bucket/')).toBe(true);
     expect(/\.[a-z0-9]+$/.test(objectId.split('/')[1])).toBe(false);
+    await app.close();
+  });
+
+  it('presigns the PUT URL with the default 900s TTL when S3_PUT_URL_TTL is unset', async () => {
+    const app = build();
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/storage',
+      payload: {}
+    });
+    expect(res.statusCode).toBe(201);
+    expect(createS3URL).toHaveBeenCalledWith('PUT', expect.any(String), {
+      expiresIn: 900
+    });
+    await app.close();
+  });
+
+  it('presigns the PUT URL with the configured S3_PUT_URL_TTL', async () => {
+    process.env.S3_PUT_URL_TTL = '3600';
+    const app = build();
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/storage',
+      payload: {}
+    });
+    expect(res.statusCode).toBe(201);
+    expect(createS3URL).toHaveBeenCalledWith('PUT', expect.any(String), {
+      expiresIn: 3600
+    });
     await app.close();
   });
 

@@ -18,6 +18,11 @@ export interface Config {
   // segment must be (seconds) for the recency fallback to classify a flow live.
   hlsUrlTtl: number;
   liveRecencyWindow: number;
+  // Presigned-URL lifetime (seconds) for the PUT URLs returned by
+  // POST /flows/{id}/storage. Defaults to the AWS SDK default (900s) so
+  // behaviour is unchanged when unset; raise it for writers that may stay
+  // offline longer than 15 minutes before finishing an upload (#129).
+  s3PutUrlTtl: number;
   // Built-in read-only inspector UI (ADR-007 D4). When true, the gateway serves
   // static assets and the /ui route; when false they are not registered at all
   // (lean conformance API). Optional, NOT in REQUIRED_ENV, default ON.
@@ -43,6 +48,9 @@ export const DEFAULT_LOG_LEVEL = 'info';
 // VOD session; 30s recency window for live-vs-VOD fallback.
 export const DEFAULT_HLS_URL_TTL = 21600;
 export const DEFAULT_LIVE_RECENCY_WINDOW = 30;
+// Presigned PUT URL TTL default (seconds). 900s matches the AWS SDK default, so
+// the allocation endpoint behaves exactly as before unless S3_PUT_URL_TTL is set.
+export const DEFAULT_S3_PUT_URL_TTL = 900;
 // Live playlist span in seconds: a DVR window ending at the live edge (default
 // 5 minutes), not the whole flow. Big enough for a few -10s jumps.
 export const DEFAULT_LIVE_WINDOW_SEC = 300;
@@ -157,6 +165,9 @@ export const loadConfig = (): Config => {
     liveRecencyWindow: process.env.LIVE_RECENCY_WINDOW
       ? Number(process.env.LIVE_RECENCY_WINDOW)
       : DEFAULT_LIVE_RECENCY_WINDOW,
+    s3PutUrlTtl: process.env.S3_PUT_URL_TTL
+      ? Number(process.env.S3_PUT_URL_TTL)
+      : DEFAULT_S3_PUT_URL_TTL,
     enableUi: parseBool(process.env.ENABLE_UI, DEFAULT_ENABLE_UI),
     keepAliveTimeoutMs: parseMs(
       process.env.KEEP_ALIVE_TIMEOUT_MS,

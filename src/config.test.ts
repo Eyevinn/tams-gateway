@@ -91,6 +91,15 @@ describe('loadConfig', () => {
     expect(config.requestTimeoutMs).toBe(300000);
   });
 
+  it('defaults S3_PUT_URL_TTL to 900 and parses it when set', () => {
+    delete process.env.S3_PUT_URL_TTL;
+    expect(loadConfig().s3PutUrlTtl).toBe(900);
+
+    process.env.S3_PUT_URL_TTL = '3600';
+    expect(loadConfig().s3PutUrlTtl).toBe(3600);
+    delete process.env.S3_PUT_URL_TTL;
+  });
+
   it('defaults and parses the long-poll limits', () => {
     delete process.env.LONG_POLL_MAX_WAIT_MS;
     delete process.env.LONG_POLL_MAX_WAITERS;
