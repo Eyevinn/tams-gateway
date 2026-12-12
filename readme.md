@@ -219,6 +219,13 @@ Only MPEG-TS (H.264/AAC) flows are playable; others return `415`. Browser playba
 also needs a CORS policy on the object store allowing `GET` + `Range` from the
 player origin.
 
+New object keys carry a file extension derived from the content type
+(`video/mp2t` becomes `.ts`, `video/mp4` becomes `.mp4`), so segment URIs in
+`output.m3u8` are directly playable by ffmpeg 8. Objects written before this
+change have no extension; ffmpeg 8's HLS demuxer rejects such segment URIs by
+default, so read those playlists with `-extension_picky 0`. Existing objects are
+not migrated. hls.js is unaffected.
+
 ## Webhooks (event notifications)
 
 The gateway can notify external services of changes via webhooks (TAMS event
