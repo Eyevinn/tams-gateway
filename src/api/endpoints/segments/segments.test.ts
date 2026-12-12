@@ -743,6 +743,36 @@ describe('listSegments paging', () => {
     await app.close();
   });
 
+  it('rejects a non-numeric page cursor with 400 and runs no query', async () => {
+    const app = buildApp(listSegments);
+    const res = await app.inject({
+      method: 'GET',
+      url: '/flows/flow-1/segments?timerange=[0:0_100:0)&reverse_order=true&page=~'
+    });
+
+    // Schema validation rejects the cursor before the handler runs, so CouchDB
+    // is never asked with a contradictory ts_start range (#139). The wire body
+    // ({ code, message }) is shaped by the global error handler, as for every
+    // other querystring validation 400; see the malformed-timerange tests.
+    expect(res.statusCode).toBe(400);
+    expect(mockClient.find).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it('rejects a page cursor the gateway could not have issued (not 20 digits)', async () => {
+    const app = buildApp(listSegments);
+    // A short numeric string is not a key toKey ever emits (keys are always
+    // zero-padded to 20 digits), so it is rejected like any other foreign cursor.
+    const res = await app.inject({
+      method: 'GET',
+      url: '/flows/flow-1/segments?page=123'
+    });
+
+    expect(res.statusCode).toBe(400);
+    expect(mockClient.find).not.toHaveBeenCalled();
+    await app.close();
+  });
+
   it('applies the page cursor as an inclusive lower bound when ascending', async () => {
     mockClient.find.mockResolvedValue({ docs: [] });
     const cursor = '00000000000000000010';
