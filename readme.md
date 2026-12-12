@@ -101,8 +101,10 @@ once) and `LONG_POLL_MAX_WAITERS_PER_FLOW` (default `200`). A request over a cap
 is answered immediately as if `wait_ms` was absent. The held time is reported as
 `held` in `Server-Timing` and the timing log. Held requests live in memory and are
 woken only by segments registered through the same process, so this assumes a
-single gateway instance (as the deletion worker does); with several pods a reader
-whose request waits on a different pod than the writer's simply times out.
+single gateway instance; with several pods a reader whose request waits on a
+different pod than the writer's simply times out. (The deletion worker, by
+contrast, takes a per-request owner lease, so it is safe to run on several
+instances.)
 
 Live edge in memory: the gateway keeps each flow's newest 64 segments in memory
 and answers `GET /flows/{id}/segments?reverse_order=true&limit=<n>` (no
