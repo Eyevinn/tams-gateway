@@ -55,7 +55,7 @@ jobs:
       - name: Start CouchDB
         run: docker run -d --name couchdb -p 5984:5984 -e COUCHDB_USER=admin -e COUCHDB_PASSWORD=password couchdb:3
       - name: Start MinIO
-        run: docker run -d --name minio -p 9000:9000 -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin minio/minio server /data
+        run: docker run -d --name minio -p 9000:9000 -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin pgsty/minio:RELEASE.2026-08-04T00-00-00Z server /data
       - name: Wait for services
         run: |
           for i in $(seq 1 30); do curl -sf http://localhost:5984/ >/dev/null && break || sleep 2; done

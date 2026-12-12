@@ -5,7 +5,12 @@
 // each. It NEVER throws: a webhook delivery failure must never fail the API
 // request that triggered the event, so every error is caught and logged. The
 // mutation handlers (putFlow, deleteFlow, postSegments) await it for
-// deterministic ordering, knowing it cannot reject.
+// deterministic ordering, knowing it cannot reject. postSegments (the hot path)
+// calls it after the reply has been sent, so delivery never delays the response.
+//
+// The list of active webhooks is cached in memory for a short TTL (see
+// DEFAULT_WEBHOOK_CACHE_TTL_MS) so a busy flow's segment POSTs do not each run a
+// database query; the webhook endpoints call invalidateWebhookCache().
 
 import { webhooksClient } from '../../db/client';
 import Logger from '../../utils/Logger';
@@ -13,12 +18,51 @@ import {
   WebhookDoc,
   WebhookEventName
 } from '../../db/schemas/webhooks/Webhook';
-import { DEFAULT_WEBHOOK_TIMEOUT_MS } from '../../config';
+import {
+  DEFAULT_WEBHOOK_CACHE_TTL_MS,
+  DEFAULT_WEBHOOK_TIMEOUT_MS,
+  parseMs
+} from '../../config';
 
 const timeoutMs = (): number =>
   process.env.WEBHOOK_TIMEOUT_MS
     ? Number(process.env.WEBHOOK_TIMEOUT_MS)
     : DEFAULT_WEBHOOK_TIMEOUT_MS;
+
+const cacheTtlMs = (): number =>
+  parseMs(process.env.WEBHOOK_CACHE_TTL_MS, DEFAULT_WEBHOOK_CACHE_TTL_MS);
+
+// The in-flight or completed lookup of active webhooks. Caching the promise also
+// collapses concurrent lookups into one query. A failed lookup is dropped so the
+// next event retries.
+let cache: { expires: number; docs: Promise<WebhookDoc[]> } | undefined;
+
+// Forget the cached webhook list. Called when a webhook is created, updated or
+// deleted through the API so the change takes effect on the next event.
+export const invalidateWebhookCache = (): void => {
+  cache = undefined;
+};
+
+const loadActiveWebhooks = (): Promise<WebhookDoc[]> => {
+  const ttl = cacheTtlMs();
+  const now = Date.now();
+  if (ttl > 0 && cache && cache.expires > now) return cache.docs;
+  // Active webhooks only: created (registered, eligible to send) or started.
+  const docs = webhooksClient
+    .find({
+      selector: { status: { $in: ['created', 'started'] } },
+      limit: 1000
+    })
+    .then((result) => result.docs);
+  if (ttl > 0) {
+    const entry = { expires: now + ttl, docs };
+    cache = entry;
+    docs.catch(() => {
+      if (cache === entry) cache = undefined;
+    });
+  }
+  return docs;
+};
 
 // Basic SSRF guard (phase 1): refuse non-http(s) URLs and the cloud metadata
 // address. A fuller egress allowlist is a follow-up (see the gap analysis).
@@ -112,12 +156,8 @@ export async function notifyWebhooks(
   context: EventContext = {}
 ): Promise<void> {
   try {
-    // Active webhooks only: created (registered, eligible to send) or started.
-    const result = await webhooksClient.find({
-      selector: { status: { $in: ['created', 'started'] } },
-      limit: 1000
-    });
-    const matched = result.docs.filter(
+    const webhooks = await loadActiveWebhooks();
+    const matched = webhooks.filter(
       (webhook) =>
         webhook.events.includes(eventType) && matchesFilters(webhook, context)
     );

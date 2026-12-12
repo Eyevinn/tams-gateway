@@ -47,7 +47,17 @@ const DeletionRequestWorkerFields = Type.Object({
   // request). Captured at request creation, while the flow doc still exists, so
   // the worker can reclaim a now-orphaned Source after destroying the flow even
   // on a resumed run where the flow doc is already gone. See performDeletion.
-  source_id: Type.Optional(Type.String())
+  source_id: Type.Optional(Type.String()),
+  // The instance that currently holds the lease on this request: a per-process
+  // random id generated at worker start. Set when the request is claimed, so an
+  // instance can tell its own in-progress request from one abandoned by a
+  // crashed instance. See src/api/utils/deletionWorker.ts.
+  owner: Type.Optional(Type.String()),
+  // When the current owner's lease expires (ISO-8601). A `started` request past
+  // this time, or with no lease at all (claimed before this field existed), may
+  // be re-claimed by another instance. The owner renews it while performDeletion
+  // runs. See src/api/utils/deletionWorker.ts.
+  lease_expiry: Type.Optional(Type.String())
 });
 
 export const DBDeletionRequest = Type.Intersect([
@@ -59,7 +69,12 @@ export const DBDeletionRequest = Type.Intersect([
 export type DeletionRequestDoc = Static<typeof DBDeletionRequest>;
 
 // The internal worker-only field names (not part of deletion-request.json).
-export const WORKER_ONLY_FIELDS = ['object_id_filter', 'source_id'] as const;
+export const WORKER_ONLY_FIELDS = [
+  'object_id_filter',
+  'source_id',
+  'owner',
+  'lease_expiry'
+] as const;
 
 // Project a persisted request doc to the spec deletion-request.json object:
 // drop CouchDB bookkeeping (_id/_rev) and the internal worker-only fields, so a

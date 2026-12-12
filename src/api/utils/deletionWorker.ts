@@ -8,19 +8,26 @@
 // completion server-side, moving status created -> started -> done (or ->
 // error).
 //
-// Resume: on startup, and on every poll, the worker scans for non-terminal
-// requests (`created` or `started`). A `started` request left behind by a
-// crashed or restarted pod is simply re-claimed and re-run; performDeletion is
-// idempotent (it re-finds whatever segments still remain), so resuming a
-// partially-done request finishes it without double-deleting.
+// Resume: on startup, and on every poll, the worker scans for claimable
+// requests (`created`, or `started` with an expired lease). A `started` request
+// left behind by a crashed or restarted instance is re-claimed and re-run once
+// its lease expires; performDeletion is idempotent (it re-finds whatever
+// segments still remain), so resuming a partially-done request finishes it
+// without double-deleting.
 //
-// Concurrency: this assumes a SINGLE gateway pod. There is no cross-pod lease,
-// so two pods could claim the same request and both run it. performDeletion is
-// idempotent enough that this is safe-ish (re-deletes nothing, bulk delete of an
-// already-deleted doc just 404/409s per doc), but it is wasteful and the status
-// transitions could race. Multi-pod claim/lease (e.g. a lease token + expiry, or
-// a single-writer queue) is a documented follow-up. See the PR description.
+// Concurrency: several gateway instances can run this worker. A claim stores an
+// owner id (per-process, generated at start) and a lease expiry through the
+// existing `_rev` compare-and-swap, so only one instance wins a given request.
+// Only an unowned (`created`) request, or a `started` request whose lease has
+// expired (or a `started` request from before this change, with no lease fields,
+// treated as expired), can be claimed. The owner renews the lease while
+// performDeletion runs; if a renewal loses the CAS, another instance has taken
+// the request over, so this instance stops working on it and does not write a
+// terminal status. A crashed instance's request is recovered after its lease
+// expires. CouchDB stays the only source of truth; the instance keeps no state
+// that affects correctness.
 
+import { v4 as uuidv4 } from 'uuid';
 import { deletionRequestsClient } from '../../db/client';
 import { DeletionRequestDoc } from '../../db/schemas/deletion-requests/DeletionRequest';
 import performDeletion from './performDeletion';
@@ -30,35 +37,76 @@ import Logger from '../../utils/Logger';
 // How often to poll for pending requests when idle.
 const POLL_INTERVAL_MS = Number(process.env.DELETION_WORKER_POLL_MS) || 2000;
 
+// How long a claim holds a request before another instance may take it over.
+const LEASE_DURATION_MS = Number(process.env.DELETION_WORKER_LEASE_MS) || 30000;
+
+// How often the owner renews its lease while performDeletion runs. Must be well
+// below LEASE_DURATION_MS so a brief CouchDB hiccup does not drop a live lease.
+const LEASE_RENEW_MS =
+  Number(process.env.DELETION_WORKER_LEASE_RENEW_MS) || 10000;
+
+// This instance's owner id, written into every request it claims. Per process,
+// so a restart or a second instance uses a different id.
+const OWNER_ID = uuidv4();
+
 let timer: NodeJS.Timeout | null = null;
 let running = false; // a process() pass is in flight
 let stopped = false; // stop() requested; do not schedule further passes
 
-// Fetch the oldest non-terminal request to work on. Ordered by creation time so
-// requests are processed roughly FIFO. Backed by DELETION_REQUESTS_STATUS_INDEX.
+// Whether a request can be claimed now. A `created` request is always free; a
+// `started` request is free only once its lease has expired, and a `started`
+// request with no lease fields (claimed before this change) is treated as
+// expired so it is recovered. Terminal requests are never claimable.
+const isClaimable = (doc: DeletionRequestDoc, now: number): boolean => {
+  if (doc.status === 'created') return true;
+  if (doc.status === 'started') {
+    if (!doc.lease_expiry) return true;
+    return Date.parse(doc.lease_expiry) <= now;
+  }
+  return false;
+};
+
+// Fetch a claimable request to work on. The selector returns `created` requests
+// and `started` requests whose lease has expired or is absent, so a request
+// another instance is actively leasing is skipped. The status equality is backed
+// by DELETION_REQUESTS_STATUS_INDEX; the lease_expiry range is a post-filter.
+// isClaimable re-checks the returned doc against the current time.
 const findPending = async (): Promise<DeletionRequestDoc | undefined> => {
+  const nowIso = new Date().toISOString();
   const res = await withCouchRetry(() =>
     deletionRequestsClient.find({
-      selector: { status: { $in: ['created', 'started'] } },
+      selector: {
+        $or: [
+          { status: 'created' },
+          { status: 'started', lease_expiry: { $exists: false } },
+          { status: 'started', lease_expiry: { $lte: nowIso } }
+        ]
+      },
       limit: 1
     })
   );
   return res.docs[0] as DeletionRequestDoc | undefined;
 };
 
-// Claim a request by moving it to `started`. Uses the doc's _rev so a concurrent
-// claim loses with a 409 (returned as claimed=false) rather than both running.
+// Claim a request by moving it to `started` and stamping this instance's owner
+// id and a fresh lease expiry. Uses the doc's _rev so a concurrent claim loses
+// with a 409 (returned as undefined) rather than both running.
 const claim = async (
-  doc: DeletionRequestDoc
+  doc: DeletionRequestDoc,
+  now: number
 ): Promise<DeletionRequestDoc | undefined> => {
-  const updated = new Date().toISOString();
+  const updated = new Date(now).toISOString();
+  const leaseExpiry = new Date(now + LEASE_DURATION_MS).toISOString();
+  const next = {
+    ...doc,
+    status: 'started' as const,
+    owner: OWNER_ID,
+    lease_expiry: leaseExpiry,
+    updated
+  };
   try {
-    const res = await deletionRequestsClient.insert({
-      ...doc,
-      status: 'started',
-      updated
-    });
-    return { ...doc, status: 'started', updated, _rev: res.rev };
+    const res = await deletionRequestsClient.insert(next);
+    return { ...next, _rev: res.rev };
   } catch (e: unknown) {
     if ((e as { statusCode?: number }).statusCode === 409) {
       // Lost the claim (or the doc moved on); let the next poll re-evaluate.
@@ -66,6 +114,68 @@ const claim = async (
     }
     throw e;
   }
+};
+
+// Keeps a claimed request's lease alive while performDeletion runs. Renews via
+// the same `_rev` compare-and-swap as the claim; a 409 means another instance
+// took the request over, which flips `lost` and stops the renewal so this
+// instance abandons the request instead of writing a terminal status over the
+// new owner's work.
+type Renewal = { stop: () => void; readonly lost: boolean };
+
+const startRenewal = (lease: { doc: DeletionRequestDoc }): Renewal => {
+  let active = true;
+  let lost = false;
+  let timer: NodeJS.Timeout | null = null;
+
+  const schedule = () => {
+    timer = setTimeout(() => void renew(), LEASE_RENEW_MS);
+  };
+
+  const renew = async (): Promise<void> => {
+    if (!active) return;
+    const now = Date.now();
+    const leaseExpiry = new Date(now + LEASE_DURATION_MS).toISOString();
+    const next = {
+      ...lease.doc,
+      owner: OWNER_ID,
+      lease_expiry: leaseExpiry,
+      updated: new Date(now).toISOString()
+    };
+    try {
+      const res = await deletionRequestsClient.insert(next);
+      lease.doc = { ...next, _rev: res.rev };
+      if (active) schedule();
+    } catch (e: unknown) {
+      if ((e as { statusCode?: number }).statusCode === 409) {
+        // Another instance claimed this request: stop and let it finish.
+        lost = true;
+        active = false;
+        Logger.red(
+          `Deletion worker: lost lease on request ${lease.doc.id}; another instance took over`
+        );
+        return;
+      }
+      // Transient error: keep the lease alive by trying again next interval.
+      Logger.red(
+        `Deletion worker: lease renewal for request ${lease.doc.id} failed: ${
+          e instanceof Error ? e.message : String(e)
+        }`
+      );
+      if (active) schedule();
+    }
+  };
+
+  schedule();
+  return {
+    stop: () => {
+      active = false;
+      if (timer) clearTimeout(timer);
+    },
+    get lost() {
+      return lost;
+    }
+  };
 };
 
 // Write a terminal status for the request, re-reading the latest revision first
@@ -117,26 +227,38 @@ const markTerminal = async (
 type ProcessResult = 'idle' | 'progressed' | 'stalled';
 
 const processOne = async (): Promise<ProcessResult> => {
+  const now = Date.now();
   const pending = await findPending();
   if (!pending) return 'idle';
+  // The request is actively leased by another instance (its lease returned by a
+  // racing read before it expired). Skip it and back off.
+  if (!isClaimable(pending, now)) return 'stalled';
 
-  const claimed = await claim(pending);
+  const claimed = await claim(pending, now);
   // Lost the claim (409). Do NOT re-pick the same doc immediately (that spins);
   // back off to the next scheduled poll.
   if (!claimed) return 'stalled';
 
+  const lease = { doc: claimed };
+  const renewal = startRenewal(lease);
   try {
     await performDeletion(claimed);
-    const ok = await markTerminal(claimed, 'done');
+    renewal.stop();
+    // Another instance took the request over mid-run: leave the terminal status
+    // to it rather than clobbering its work.
+    if (renewal.lost) return 'stalled';
+    const ok = await markTerminal(lease.doc, 'done');
     if (ok) Logger.black(`Deletion worker: completed request ${claimed.id}`);
     return ok ? 'progressed' : 'stalled';
   } catch (err) {
+    renewal.stop();
+    if (renewal.lost) return 'stalled';
     Logger.red(
       `Deletion worker: request ${claimed.id} failed: ${
         err instanceof Error ? err.message : String(err)
       }`
     );
-    const ok = await markTerminal(claimed, 'error', err);
+    const ok = await markTerminal(lease.doc, 'error', err);
     return ok ? 'progressed' : 'stalled';
   }
 };

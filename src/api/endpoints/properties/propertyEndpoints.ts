@@ -85,15 +85,20 @@ export const propertyEndpoints = (
           tags: [tag],
           description: `Create or update the ${resourceName} ${field}`,
           body: valueSchema
+        },
+        // Fastify >=5.12.1 validates and coerces a root primitive body against
+        // the schema (GHSA-w2qp-rph6-63g4), so a wrong-typed value such as a
+        // JSON number would be coerced to a string and silently accepted. A
+        // preValidation hook runs after body parsing but before Fastify's schema
+        // validation and coercion, so it sees the raw value and rejects a
+        // wrong-typed body with 400, preserving the client contract.
+        preValidation: async (request) => {
+          if (!Value.Check(valueSchema, request.body)) {
+            throw httpError(400, `Invalid value for ${resourceName} ${field}`);
+          }
         }
       },
       async (request, reply) => {
-        // Fastify does not validate a primitive top-level body against the
-        // schema, so check it explicitly (else a number could be stored as a
-        // string property and break the GET response schema).
-        if (!Value.Check(valueSchema, request.body)) {
-          throw httpError(400, `Invalid value for ${resourceName} ${field}`);
-        }
         const doc = await getOrUndefined(client, request.params.id);
         if (!doc) throw notFound(request.params.id);
         if (guardReadOnly && doc.read_only) {

@@ -1,6 +1,7 @@
 import { Static } from '@sinclair/typebox';
 import { FastifyPluginCallback } from 'fastify';
 import { v4 as uuidv4 } from 'uuid';
+import { invalidateWebhookCache } from '../../utils/notifyWebhooks';
 import { webhooksClient } from '../../../db/client';
 import {
   WebhookPost,
@@ -36,6 +37,7 @@ const postWebhook: FastifyPluginCallback = (fastify, _, next) => {
         status
       };
       await webhooksClient.insert(doc);
+      invalidateWebhookCache();
       reply.code(201).send(toWebhookGet(doc));
     }
   );

@@ -4,6 +4,7 @@ import ErrorResponse from '../../utils/error-response';
 import { Storage } from '../../../db/schemas/storage/Storage';
 import { v4 as uuidv4 } from 'uuid';
 import createS3URL from '../../utils/createS3URL';
+import { DEFAULT_S3_PUT_URL_TTL } from '../../../config';
 
 const PostStorageErrorBody = Type.Intersect([
   ErrorResponse,
@@ -43,6 +44,25 @@ const opts = {
 const DEFAULT_LIMIT = 1;
 const DEFAULT_CONTENT_TYPE = 'video/mp2t';
 
+// Endpoint plugins read runtime config from the environment directly (same
+// pattern as createS3URL and getHlsPlaylist), so the PUT URL TTL is resolved
+// here rather than threaded through the API builder. 900s matches the SDK
+// default, so the lifetime is unchanged unless S3_PUT_URL_TTL is set (#129).
+const s3PutUrlTtl = (): number =>
+  process.env.S3_PUT_URL_TTL
+    ? Number(process.env.S3_PUT_URL_TTL)
+    : DEFAULT_S3_PUT_URL_TTL;
+
+// Map a media object's content type to a file extension so new object keys
+// (and therefore their presigned GET URLs) carry one. ffmpeg 8's HLS demuxer
+// rejects segment URIs without a known extension by default. Unknown content
+// types get no extension; object_id is opaque to clients (spec/schemas/
+// flow-storage.json) so this stays backwards compatible.
+const EXTENSION_BY_CONTENT_TYPE: Record<string, string> = {
+  'video/mp2t': '.ts',
+  'video/mp4': '.mp4'
+};
+
 // Allocate media objects in the pre-provisioned bucket (S3_BUCKET) and return
 // presigned PUT URLs. The bucket must already exist; the gateway never creates
 // buckets. object_id is `<bucket>/<key>` so the same value resolves to a GET
@@ -57,13 +77,17 @@ const postStorage: FastifyPluginCallback = (fastify, _, next) => {
     const limit = request.body.limit ?? DEFAULT_LIMIT;
     const contentType = request.body.content_type ?? DEFAULT_CONTENT_TYPE;
 
+    const extension = EXTENSION_BY_CONTENT_TYPE[contentType] ?? '';
+
     const media_objects = [];
     for (let i = 0; i < limit; i++) {
-      const object_id = `${bucket}/${uuidv4()}`;
+      const object_id = `${bucket}/${uuidv4()}${extension}`;
       media_objects.push({
         object_id,
         put_url: {
-          url: await createS3URL('PUT', object_id),
+          url: await createS3URL('PUT', object_id, {
+            expiresIn: s3PutUrlTtl()
+          }),
           'content-type': contentType
         }
       });

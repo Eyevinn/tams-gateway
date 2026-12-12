@@ -11,7 +11,13 @@ vi.mock('../../../db/client', () => ({
   }
 }));
 
+vi.mock('../../utils/notifyWebhooks', () => ({
+  invalidateWebhookCache: vi.fn(),
+  default: vi.fn()
+}));
+
 import { webhooksClient } from '../../../db/client';
+import { invalidateWebhookCache } from '../../utils/notifyWebhooks';
 import postWebhook from './postWebhook';
 import listWebhooks from './listWebhooks';
 import getWebhook from './getWebhook';
@@ -274,5 +280,49 @@ describe('deleteWebhook', () => {
     expect(res.statusCode).toBe(404);
     expect(mock.destroy).not.toHaveBeenCalled();
     await app.close();
+  });
+});
+
+describe('webhook list cache invalidation', () => {
+  it('is cleared when a webhook is created, updated and deleted', async () => {
+    const existing = {
+      _id: 'wh-1',
+      _rev: '1-a',
+      id: 'wh-1',
+      url: 'https://hook.example.com/x',
+      events: ['flows/created'],
+      status: 'started'
+    };
+    mock.insert.mockResolvedValue({ ok: true });
+    mock.get.mockResolvedValue(existing);
+    mock.destroy.mockResolvedValue({ ok: true });
+    const body = {
+      url: 'https://hook.example.com/x',
+      events: ['flows/created']
+    };
+
+    const post = buildApp(postWebhook);
+    await post.inject({
+      method: 'POST',
+      url: '/service/webhooks',
+      payload: body
+    });
+    expect(invalidateWebhookCache).toHaveBeenCalledTimes(1);
+
+    const put = buildApp(putWebhook);
+    await put.inject({
+      method: 'PUT',
+      url: '/service/webhooks/wh-1',
+      payload: {
+        ...body,
+        id: 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d',
+        status: 'created'
+      }
+    });
+    expect(invalidateWebhookCache).toHaveBeenCalledTimes(2);
+
+    const del = buildApp(deleteWebhook);
+    await del.inject({ method: 'DELETE', url: '/service/webhooks/wh-1' });
+    expect(invalidateWebhookCache).toHaveBeenCalledTimes(3);
   });
 });

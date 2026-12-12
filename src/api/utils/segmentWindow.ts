@@ -60,14 +60,11 @@ export const findWindowStart = async (
 // Whether a ts_start condition can match nothing because its lower bound is past
 // an upper one. Such a condition must not reach CouchDB, which then drops the
 // index range, including flow_id, and reads every segment in the database.
-//
-// A page cursor is client input. One that is not a number is left to CouchDB,
-// whose string order differs from JavaScript's.
 export const isEmptyRange = (
   tsStart: Record<string, string> | undefined
 ): boolean => {
   const { $gte, $lt, $lte } = tsStart ?? {};
-  if ($gte === undefined || !/^\d+$/.test($gte)) {
+  if ($gte === undefined) {
     return false;
   }
   return (

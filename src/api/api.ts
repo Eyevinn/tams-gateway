@@ -36,7 +36,13 @@ import propertyEndpoints, {
 } from './endpoints/properties/propertyEndpoints';
 import tagsEndpoints from './endpoints/properties/tagsEndpoints';
 import CollectionItem from '../db/schemas/common/CollectionItem';
-import { DEFAULT_ENABLE_UI, DEFAULT_LOG_LEVEL } from '../config';
+import {
+  DEFAULT_CONNECTION_TIMEOUT_MS,
+  DEFAULT_ENABLE_UI,
+  DEFAULT_KEEP_ALIVE_TIMEOUT_MS,
+  DEFAULT_LOG_LEVEL,
+  DEFAULT_REQUEST_TIMEOUT_MS
+} from '../config';
 
 // All runtime configuration the API needs is passed in by the caller (see
 // server.ts), so this builder reads no environment itself and is trivially
@@ -49,10 +55,41 @@ export interface ApiOptions {
   // Built-in read-only inspector UI (ADR-007 D4). Defaults to DEFAULT_ENABLE_UI
   // so a bare api() call in tests still mirrors production behaviour.
   enableUi?: boolean;
+  // HTTP server timeouts in ms (see config.ts for why keep-alive is raised).
+  keepAliveTimeoutMs?: number;
+  requestTimeoutMs?: number;
+  connectionTimeoutMs?: number;
 }
 
+// Node requires headersTimeout > keepAliveTimeout (otherwise an idle keep-alive
+// socket can be torn down by the headers timer), and requestTimeout to be 0 or
+// at least headersTimeout. Derive consistent values from the configured ones.
+export const resolveServerTimeouts = (opts: ApiOptions) => {
+  const keepAliveTimeout =
+    opts.keepAliveTimeoutMs ?? DEFAULT_KEEP_ALIVE_TIMEOUT_MS;
+  const headersTimeout = Math.max(60000, keepAliveTimeout + 1000);
+  const configuredRequest = opts.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+  const requestTimeout =
+    configuredRequest === 0 ? 0 : Math.max(configuredRequest, headersTimeout);
+  return {
+    keepAliveTimeout,
+    headersTimeout,
+    requestTimeout,
+    connectionTimeout: opts.connectionTimeoutMs ?? DEFAULT_CONNECTION_TIMEOUT_MS
+  };
+};
+
 export default (opts: ApiOptions) => {
+  const {
+    keepAliveTimeout,
+    headersTimeout,
+    requestTimeout,
+    connectionTimeout
+  } = resolveServerTimeouts(opts);
   const api = fastify({
+    keepAliveTimeout,
+    requestTimeout,
+    connectionTimeout,
     routerOptions: { ignoreTrailingSlash: true },
     // Structured request logging in all environments except tests.
     logger:
@@ -60,6 +97,8 @@ export default (opts: ApiOptions) => {
         ? false
         : { level: opts.logLevel ?? DEFAULT_LOG_LEVEL }
   }).withTypeProvider<TypeBoxTypeProvider>();
+  // Fastify has no option for headersTimeout; set it on the Node server.
+  api.server.headersTimeout = headersTimeout;
 
   // Restrict CORS to the configured origins; default to reflecting any origin.
   api.register(cors, { origin: opts.corsOrigin ?? true });

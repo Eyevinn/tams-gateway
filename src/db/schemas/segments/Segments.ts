@@ -10,7 +10,11 @@ const DBSegment = Type.Intersect([
   Type.Object({
     flow_id: Type.String(),
     ts_start: Type.String(),
-    ts_end: Type.String()
+    ts_end: Type.String(),
+    // Epoch ms at which the gateway registered the segment (postSegments).
+    // Internal: never returned by the API; read time minus this is the
+    // index/visibility latency. Absent on segments stored before it existed.
+    registered_at: Type.Optional(Type.Number())
   })
 ]);
 

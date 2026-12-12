@@ -72,10 +72,54 @@ Optional variables: `PORT` (default `8000`), `AWS_REGION` (default
 `eu-north-1`), `CORS_ORIGIN` (comma-separated allowlist), `LOG_LEVEL`,
 `ENABLE_UI` (default `true`, serves the inspector UI at `/ui`), `HLS_URL_TTL`
 (default `21600`, presigned segment-URL lifetime in seconds for HLS output),
+`S3_PUT_URL_TTL` (default `900`, presigned PUT-URL lifetime in seconds for storage
+allocated by `POST /flows/{id}/storage`; raise it for writers that may stay offline
+longer than 15 minutes before finishing an upload),
 `LIVE_RECENCY_WINDOW` (default `30`, seconds within which the latest segment marks
 a flow live), `LIVE_WINDOW_SEC` (default `300`, span in seconds of the live
 HLS playlist DVR window ending at the live edge) and `WEBHOOK_TIMEOUT_MS` (default
 `5000`, per-webhook delivery timeout in milliseconds for outbound event POSTs).
+
+HTTP server timeouts (milliseconds): `KEEP_ALIVE_TIMEOUT_MS` (default `65000`,
+how long an idle keep-alive connection is held open; Node's own default of 5 s is
+shorter than typical ingress idle timeouts, which makes clients reuse sockets the
+gateway has already closed), `REQUEST_TIMEOUT_MS` (default `300000`, time allowed
+to receive a whole request, `0` disables) and `CONNECTION_TIMEOUT_MS` (default
+`0`, socket inactivity timeout, `0` disables). The gateway keeps Node's
+`headersTimeout` above `KEEP_ALIVE_TIMEOUT_MS` as Node requires.
+
+Long-poll for new segments (gateway extension, not part of the TAMS spec):
+`GET /flows/{id}/segments?wait_ms=<ms>&newer_than=<sec>:<nanosec>` answers like
+a plain listing, but when the flow has no segment ending after `newer_than` (a
+TAI timestamp, the format used in timeranges) it holds the request until a
+segment is registered for that flow or `wait_ms` elapses, so a live reader sees a
+new segment the moment it is registered instead of up to one poll interval later.
+On timeout it answers with the current result. Without both parameters, or when
+something newer already exists, it answers immediately. Example:
+`GET /flows/<flow-id>/segments?timerange=[1700000000:0_&wait_ms=20000&newer_than=1700000012:0`.
+Settings: `LONG_POLL_MAX_WAIT_MS` (default `25000`, a larger `wait_ms` is clamped
+to it; keep it below your ingress idle timeout and `KEEP_ALIVE_TIMEOUT_MS`, `0`
+disables the feature), `LONG_POLL_MAX_WAITERS` (default `1000`, requests held at
+once) and `LONG_POLL_MAX_WAITERS_PER_FLOW` (default `200`). A request over a cap
+is answered immediately as if `wait_ms` was absent. The held time is reported as
+`held` in `Server-Timing` and the timing log. Held requests live in memory, and a
+held reader is woken both by a segment registered through this instance and, across
+instances, by the segments changes feed (see below), so a reader held on one
+instance is woken no matter which instance stored the segment.
+
+Live edge in memory: the gateway keeps each flow's newest 64 segments in memory
+and answers `GET /flows/{id}/segments?reverse_order=true&limit=<n>` (no
+`timerange`, no `page`, `limit` below 64) and the long-poll's "is there something
+newer" check from there, so a live reader does not wait for CouchDB's index to
+take in the writes of a busy flow. A flow's entry is filled by a normal read,
+updated by every segment registered through this instance, and kept in step with
+the other instances by following the segments `_changes` feed: a segment
+registered or deleted through any instance reaches every instance's live edge, so
+several instances behind one address give the same answers as one. When the feed
+is not connected or has fallen behind, the read bypasses the live edge and goes to
+CouchDB, so answers stay correct and only slower; any other listing always goes to
+CouchDB. `SEGMENT_LIVE_CACHE=false` turns the live edge off (default on), which
+also stops following the feed. The step shows as `memory` in `Server-Timing`.
 
 If you are using the couchDB and Minio services from OSC then this file will look like:
 
@@ -87,6 +131,12 @@ S3_ENDPOINT_URL=<LINK TO OSC MINIO SERVICES>
 AWS_ACCESS_KEY_ID=<RootUSer> //Set when creating OSC Minio Service
 AWS_SECRET_ACCESS_KEY=<RootPassword> //Set when creating OSC Minio Service
 ```
+
+Inside OSC, use the CouchDB instance's cluster-internal address (shown on the
+instance's page) as `DB_URL` instead of its public one, so database traffic skips
+the ingress. Keep `S3_ENDPOINT_URL` public: the gateway puts it in the download
+and upload links it hands to clients, and they reach storage from outside. The
+start-up log prints the database address with the user name and password masked.
 
 To start TAMS-Gateway
 
@@ -172,6 +222,13 @@ Only MPEG-TS (H.264/AAC) flows are playable; others return `415`. Browser playba
 also needs a CORS policy on the object store allowing `GET` + `Range` from the
 player origin.
 
+New object keys carry a file extension derived from the content type
+(`video/mp2t` becomes `.ts`, `video/mp4` becomes `.mp4`), so segment URIs in
+`output.m3u8` are directly playable by ffmpeg 8. Objects written before this
+change have no extension; ffmpeg 8's HLS demuxer rejects such segment URIs by
+default, so read those playlists with `-extension_picky 0`. Existing objects are
+not migrated. hls.js is unaffected.
+
 ## Webhooks (event notifications)
 
 The gateway can notify external services of changes via webhooks (TAMS event
@@ -198,8 +255,24 @@ any `GET`. Whether webhooks are supported is advertised in
 
 Delivery is best-effort with a per-webhook timeout (`WEBHOOK_TIMEOUT_MS`); a slow
 or failing subscriber never blocks or fails the API request that triggered the
-event. As a basic SSRF mitigation, delivery to non-HTTP(S) URLs and the cloud
+event. `flows/segments_added` is sent after the segment POST has been answered.
+The list of active webhooks is cached in memory for `WEBHOOK_CACHE_TTL_MS`
+(default `5000`, `0` disables the cache) and the cache is cleared whenever a
+webhook is created, updated or deleted through the API; a change made by another
+gateway instance or directly in the database takes effect within the TTL. As a
+basic SSRF mitigation, delivery to non-HTTP(S) URLs and the cloud
 metadata address is refused.
+
+## Request timing
+
+`POST /flows/{id}/segments` and `GET /flows/{id}/segments` report where the time
+went in a `Server-Timing` response header and in one structured log line per
+request (`timingMs`). Steps: `bulk` and `revs` (rev lookup, only on a re-post) for
+POST, `window`, `find` and `sign` for GET. The POST log line also carries
+`webhooks`, which runs after the reply. Each registered segment document stores a
+`registered_at` epoch-millisecond write time (internal, never returned by the
+API); the GET log line reports `newestSegmentAgeMs`, the age of the newest
+returned segment, to measure how soon a segment becomes visible.
 
 ## Inspector UI
 

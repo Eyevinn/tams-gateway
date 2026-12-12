@@ -18,10 +18,24 @@ export interface Config {
   // segment must be (seconds) for the recency fallback to classify a flow live.
   hlsUrlTtl: number;
   liveRecencyWindow: number;
+  // Presigned-URL lifetime (seconds) for the PUT URLs returned by
+  // POST /flows/{id}/storage. Defaults to the AWS SDK default (900s) so
+  // behaviour is unchanged when unset; raise it for writers that may stay
+  // offline longer than 15 minutes before finishing an upload (#129).
+  s3PutUrlTtl: number;
   // Built-in read-only inspector UI (ADR-007 D4). When true, the gateway serves
   // static assets and the /ui route; when false they are not registered at all
   // (lean conformance API). Optional, NOT in REQUIRED_ENV, default ON.
   enableUi: boolean;
+  // HTTP server timeouts (ms). See DEFAULT_KEEP_ALIVE_TIMEOUT_MS.
+  keepAliveTimeoutMs: number;
+  requestTimeoutMs: number;
+  connectionTimeoutMs: number;
+  // Long-poll for new segments (GET /flows/{id}/segments?wait_ms=...). See
+  // DEFAULT_LONG_POLL_MAX_WAIT_MS.
+  longPollMaxWaitMs: number;
+  longPollMaxWaiters: number;
+  longPollMaxWaitersPerFlow: number;
 }
 
 // Shared defaults so a single source defines them. createS3URL reads the region
@@ -34,15 +48,42 @@ export const DEFAULT_LOG_LEVEL = 'info';
 // VOD session; 30s recency window for live-vs-VOD fallback.
 export const DEFAULT_HLS_URL_TTL = 21600;
 export const DEFAULT_LIVE_RECENCY_WINDOW = 30;
+// Presigned PUT URL TTL default (seconds). 900s matches the AWS SDK default, so
+// the allocation endpoint behaves exactly as before unless S3_PUT_URL_TTL is set.
+export const DEFAULT_S3_PUT_URL_TTL = 900;
 // Live playlist span in seconds: a DVR window ending at the live edge (default
 // 5 minutes), not the whole flow. Big enough for a few -10s jumps.
 export const DEFAULT_LIVE_WINDOW_SEC = 300;
 // Inspector UI defaults ON (ADR-007 D4): the inspector is the human value of
 // "single-click runnable", is read-only and cheap. Set ENABLE_UI=false to drop it.
 export const DEFAULT_ENABLE_UI = true;
+// HTTP server timeouts. Node's default keep-alive timeout is 5 s, below the idle
+// timeout of typical ingress / load balancers, so a client can reuse a socket
+// the gateway has just closed ("connection closed before message completed").
+// 65 s outlives the common 60 s ingress idle timeout. The request timeout is
+// Node's default (5 min, whole request incl. body); the connection timeout
+// defaults to 0 (disabled, Fastify's default).
+export const DEFAULT_KEEP_ALIVE_TIMEOUT_MS = 65000;
+export const DEFAULT_REQUEST_TIMEOUT_MS = 300000;
+export const DEFAULT_CONNECTION_TIMEOUT_MS = 0;
+// How long (ms) the list of active webhooks is cached in memory before it is
+// re-read from the database. Webhook create/update/delete through this API
+// invalidates the cache immediately; the TTL only bounds staleness for changes
+// made elsewhere (another gateway pod, direct DB edits). 0 disables the cache.
+export const DEFAULT_WEBHOOK_CACHE_TTL_MS = 5000;
 // Per-webhook delivery timeout (ms) for outbound event POSTs. A slow or hung
 // subscriber must not stall the API request that triggered the event.
 export const DEFAULT_WEBHOOK_TIMEOUT_MS = 5000;
+// Long-poll for new segments (a gateway extension of GET /flows/{id}/segments).
+// The longest a request may be held (ms); a larger wait_ms is clamped to it. It
+// must stay below the idle timeout of typical ingresses (often 30-60 s) and
+// below KEEP_ALIVE_TIMEOUT_MS. 0 disables the long-poll. The cap on requests
+// held at once (in total and per flow) keeps a flood of pollers from piling up
+// open connections; a request over the cap is answered immediately, as without
+// wait_ms. Held requests live in this process only (single gateway instance).
+export const DEFAULT_LONG_POLL_MAX_WAIT_MS = 25000;
+export const DEFAULT_LONG_POLL_MAX_WAITERS = 1000;
+export const DEFAULT_LONG_POLL_MAX_WAITERS_PER_FLOW = 200;
 
 // Parse a boolean env var. Treats unset as the provided default; "false"/"0"/"no"
 // (case-insensitive) as false; everything else present as true.
@@ -54,6 +95,17 @@ export const parseBool = (
   const v = value.trim().toLowerCase();
   if (v === 'false' || v === '0' || v === 'no' || v === '') return false;
   return true;
+};
+
+// Parse a non-negative number of milliseconds from an env var, falling back to
+// the default when unset, empty or not a valid number.
+export const parseMs = (
+  value: string | undefined,
+  fallback: number
+): number => {
+  if (value === undefined || value.trim() === '') return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
 };
 
 // Parse a comma-separated CORS_ORIGIN allow-list, or `true` (reflect any origin)
@@ -113,6 +165,33 @@ export const loadConfig = (): Config => {
     liveRecencyWindow: process.env.LIVE_RECENCY_WINDOW
       ? Number(process.env.LIVE_RECENCY_WINDOW)
       : DEFAULT_LIVE_RECENCY_WINDOW,
-    enableUi: parseBool(process.env.ENABLE_UI, DEFAULT_ENABLE_UI)
+    s3PutUrlTtl: process.env.S3_PUT_URL_TTL
+      ? Number(process.env.S3_PUT_URL_TTL)
+      : DEFAULT_S3_PUT_URL_TTL,
+    enableUi: parseBool(process.env.ENABLE_UI, DEFAULT_ENABLE_UI),
+    keepAliveTimeoutMs: parseMs(
+      process.env.KEEP_ALIVE_TIMEOUT_MS,
+      DEFAULT_KEEP_ALIVE_TIMEOUT_MS
+    ),
+    requestTimeoutMs: parseMs(
+      process.env.REQUEST_TIMEOUT_MS,
+      DEFAULT_REQUEST_TIMEOUT_MS
+    ),
+    connectionTimeoutMs: parseMs(
+      process.env.CONNECTION_TIMEOUT_MS,
+      DEFAULT_CONNECTION_TIMEOUT_MS
+    ),
+    longPollMaxWaitMs: parseMs(
+      process.env.LONG_POLL_MAX_WAIT_MS,
+      DEFAULT_LONG_POLL_MAX_WAIT_MS
+    ),
+    longPollMaxWaiters: parseMs(
+      process.env.LONG_POLL_MAX_WAITERS,
+      DEFAULT_LONG_POLL_MAX_WAITERS
+    ),
+    longPollMaxWaitersPerFlow: parseMs(
+      process.env.LONG_POLL_MAX_WAITERS_PER_FLOW,
+      DEFAULT_LONG_POLL_MAX_WAITERS_PER_FLOW
+    )
   };
 };
