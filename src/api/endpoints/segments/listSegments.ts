@@ -28,6 +28,7 @@ import {
   primeLiveEdge,
   serveLiveEdge
 } from '../../utils/liveEdge';
+import { feedHealthy } from '../../utils/segmentFeed';
 
 const SegmentsArray = Type.Array(Segment);
 
@@ -164,7 +165,10 @@ const listSegments: FastifyPluginCallback = (fastify, _, next) => {
       const held = hold(id, wait_ms, closed.signal);
       if (held) {
         try {
-          const cachedEnd = newestEnd(id);
+          // Only trust the cached newest end while the changes feed is healthy;
+          // otherwise this instance may not have seen another instance's writes,
+          // so read the newest end from CouchDB.
+          const cachedEnd = feedHealthy() ? newestEnd(id) : undefined;
           let newestKey: string | null;
           if (cachedEnd !== undefined) {
             newestKey = cachedEnd;
@@ -249,9 +253,13 @@ const listSegments: FastifyPluginCallback = (fastify, _, next) => {
     const max = limit ?? DEFAULT_LIMIT;
     // Fetch one extra row to detect a following page without a second query.
     // A window that no segment ends after cannot hold any, so skip the query.
-    // The live edge (newest segments, no window, no page) can come from memory.
+    // The live edge (newest segments, no window, no page) can come from memory,
+    // but only while the changes feed is healthy: if it is not connected or has
+    // fallen behind, bypass the live edge and read CouchDB so answers stay
+    // correct across instances.
     const liveEdge =
       liveEdgeEnabled() &&
+      feedHealthy() &&
       Boolean(reverse_order) &&
       !timerange &&
       !page &&

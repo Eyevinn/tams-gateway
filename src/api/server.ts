@@ -6,6 +6,7 @@ import {
   startDeletionWorker,
   stopDeletionWorker
 } from './utils/deletionWorker';
+import { startSegmentFeed, stopSegmentFeed } from './utils/segmentFeed';
 
 const initServer = async () => {
   // Validate required environment up front and fail fast on misconfiguration.
@@ -27,9 +28,15 @@ const initServer = async () => {
   // Start the background deletion worker. It claims pending Flow Delete Requests
   // (status `created`) and runs the per-batch delete + reclaim to completion, and
   // on startup resumes any non-terminal request left behind by a previous
-  // process so a pod restart recovers. Assumes a single gateway pod (see
-  // deletionWorker.ts for the multi-pod follow-up).
+  // process so a pod restart recovers. It takes a per-request owner lease, so it
+  // is safe to run on several instances.
   startDeletionWorker();
+
+  // Follow the segments changes feed so this instance's live edge and long-poll
+  // waiters see segments any instance registers or deletes, which lets several
+  // instances behind one address give the same answers as one (ADR-010). No-op
+  // when SEGMENT_LIVE_CACHE=false.
+  startSegmentFeed();
 
   // Close the server cleanly on termination so rolling deploys drain in-flight
   // requests instead of dropping them.
@@ -37,6 +44,7 @@ const initServer = async () => {
     Logger.black(`Received ${signal}, shutting down`);
     try {
       stopDeletionWorker();
+      stopSegmentFeed();
       await server.close();
       process.exit(0);
     } catch (err) {
