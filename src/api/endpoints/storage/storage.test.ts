@@ -64,6 +64,48 @@ describe('postStorage', () => {
     await app.close();
   });
 
+  it('gives default (video/mp2t) object keys a .ts extension', async () => {
+    const app = build();
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/storage',
+      payload: {}
+    });
+    expect(res.statusCode).toBe(201);
+    const body = res.json();
+    expect(body.media_objects[0].object_id.endsWith('.ts')).toBe(true);
+    await app.close();
+  });
+
+  it('gives video/mp4 object keys a .mp4 extension', async () => {
+    const app = build();
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/storage',
+      payload: { content_type: 'video/mp4' }
+    });
+    expect(res.statusCode).toBe(201);
+    const body = res.json();
+    expect(body.media_objects[0].object_id.endsWith('.mp4')).toBe(true);
+    await app.close();
+  });
+
+  it('gives an unknown content type no extension', async () => {
+    const app = build();
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/storage',
+      payload: { content_type: 'application/octet-stream' }
+    });
+    expect(res.statusCode).toBe(201);
+    const body = res.json();
+    const objectId: string = body.media_objects[0].object_id;
+    // Bare `<bucket>/<uuid>`, no trailing extension.
+    expect(objectId.startsWith('tams-bucket/')).toBe(true);
+    expect(/\.[a-z0-9]+$/.test(objectId.split('/')[1])).toBe(false);
+    await app.close();
+  });
+
   it('rejects a limit above the server cap with 400 (DoS guard)', async () => {
     // An unbounded limit previously allocated until the V8 heap OOMed; the
     // schema now caps it so an over-limit request is rejected, not fatal.
