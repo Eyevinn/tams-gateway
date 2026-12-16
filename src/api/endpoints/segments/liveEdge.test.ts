@@ -12,6 +12,28 @@ import { TypeBoxTypeProvider } from '@fastify/type-provider-typebox';
 
 vi.mock('../../../db/client', () => ({
   segmentsClient: { find: vi.fn(), fetchRevs: vi.fn(), bulk: vi.fn() },
+  // The allocation guard (issue #126) treats every posted object as allocated to
+  // flow f1 (the only flow these tests post to), so registration takes the happy
+  // path without a segments $in query that would skew the find-count assertions.
+  allocationsClient: {
+    get: vi.fn(),
+    fetch: vi.fn(async ({ keys }: { keys: string[] }) => ({
+      total_rows: 0,
+      offset: 0,
+      rows: keys.map((k) => ({
+        id: k,
+        key: k,
+        doc: {
+          _id: k,
+          _rev: '1-a',
+          object_id: k,
+          flow_id: 'f1',
+          allocated_at: 1
+        }
+      }))
+    })),
+    bulk: vi.fn().mockResolvedValue([])
+  },
   webhooksClient: { find: vi.fn().mockResolvedValue({ docs: [] }) }
 }));
 vi.mock('../../utils/createS3URL', () => ({

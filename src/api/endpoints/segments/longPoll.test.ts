@@ -10,11 +10,35 @@ import {
 import fastify, { FastifyInstance } from 'fastify';
 import { TypeBoxTypeProvider } from '@fastify/type-provider-typebox';
 
+// Which flow the next POST registers for, so the allocation guard (issue #126)
+// sees each posted object as allocated to the flow it is registered into and
+// takes the happy path. Set by the `post` helper before each injection.
+const guardState = vi.hoisted(() => ({ registerFlow: 'f1' }));
+
 vi.mock('../../../db/client', () => ({
   segmentsClient: {
     find: vi.fn(),
     fetchRevs: vi.fn(),
     bulk: vi.fn()
+  },
+  allocationsClient: {
+    get: vi.fn(),
+    fetch: vi.fn(async ({ keys }: { keys: string[] }) => ({
+      total_rows: 0,
+      offset: 0,
+      rows: keys.map((k) => ({
+        id: k,
+        key: k,
+        doc: {
+          _id: k,
+          _rev: '1-a',
+          object_id: k,
+          flow_id: guardState.registerFlow,
+          allocated_at: 1
+        }
+      }))
+    })),
+    bulk: vi.fn().mockResolvedValue([])
   },
   webhooksClient: { find: vi.fn().mockResolvedValue({ docs: [] }) }
 }));
@@ -77,6 +101,7 @@ const list = (query: string) =>
   app.inject({ method: 'GET', url: `/flows/f1/segments?${query}` });
 const post = (flow: string, startSec: number, endSec: number) => {
   store.push(doc(startSec, endSec));
+  guardState.registerFlow = flow;
   return app.inject({
     method: 'POST',
     url: `/flows/${flow}/segments`,

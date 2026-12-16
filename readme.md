@@ -192,6 +192,15 @@ Segments are time-addressed using the TAMS timerange format
 gateway creates the required CouchDB databases and the segment index
 automatically.
 
+`POST /flows/{id}/storage` records an allocation for every Media Object it hands
+a presigned PUT URL for in a dedicated `allocations` database (keyed by
+`object_id`). `POST /flows/{id}/segments` then only registers an object this flow
+was allocated, or one already registered as a segment in another flow (allowed
+cross-flow reuse); the allocation record is removed when the object is
+registered. Objects allocated just before an upgrade to this behaviour have no
+record, so for a short cutover window after the `allocations` database is first
+created a record-less, never-registered object is still accepted.
+
 `GET /flows/{id}/segments` is paged: pass `limit` to cap the page size, and follow
 the `Link: <...>; rel="next"` response header (or pass the `X-Paging-NextKey` value
 back as the `page` query parameter) to read the next page. Responses also carry
