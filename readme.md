@@ -80,6 +80,27 @@ a flow live), `LIVE_WINDOW_SEC` (default `300`, span in seconds of the live
 HLS playlist DVR window ending at the live edge) and `WEBHOOK_TIMEOUT_MS` (default
 `5000`, per-webhook delivery timeout in milliseconds for outbound event POSTs).
 
+### Background workers
+
+The gateway runs two in-process background workers, started at startup and
+stopped on shutdown. They coordinate across instances through CouchDB leases, so
+it is safe to run several gateway instances.
+
+- **Deletion worker** drains asynchronous Flow Delete Requests (the `202` from
+  `DELETE /flows/{id}` and `DELETE /flows/{id}/segments`) to completion
+  server-side. Tunables: `DELETION_WORKER_POLL_MS` (default `2000`, idle poll
+  interval), `DELETION_WORKER_LEASE_MS` (default `30000`, per-request lease
+  duration) and `DELETION_WORKER_LEASE_RENEW_MS` (default `10000`, lease renewal
+  interval while a deletion runs).
+- **Allocation GC worker** garbage collects Media Objects that were allocated by
+  `POST /flows/{id}/storage` but never registered as Flow Segments, so
+  allocated-but-unregistered objects do not leak. It sweeps for allocation
+  records older than the advertised `min_object_timeout` plus one sweep interval
+  and reclaims each object no surviving segment references. Tunables:
+  `ALLOCATION_GC_POLL_MS` (default `300000`, sweep interval) and
+  `ALLOCATION_GC_LEASE_MS` (default equals the sweep interval, sweep lease
+  duration).
+
 HTTP server timeouts (milliseconds): `KEEP_ALIVE_TIMEOUT_MS` (default `65000`,
 how long an idle keep-alive connection is held open; Node's own default of 5 s is
 shorter than typical ingress idle timeouts, which makes clients reuse sockets the

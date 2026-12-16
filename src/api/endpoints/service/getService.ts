@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 // (resolveJsonModule is enabled). Distinct from api_version below, which is the
 // TAMS spec version this gateway targets.
 import { version as gatewayVersion } from '../../../../package.json';
+import { MIN_OBJECT_TIMEOUT } from '../../utils/minObjectTimeout';
 
 // Image build timestamp, written to build-time.txt at the repo root by the
 // Dockerfile at image build time. Read once at module load and advertised so
@@ -39,8 +40,10 @@ const SERVICE = {
   api_version: '8.1',
   // min_object_timeout / min_presigned_url_timeout use the Timestamp format
   // (<seconds>:<nanoseconds>). The default presigned PUT TTL is well within
-  // these minimums.
-  min_object_timeout: '300:0',
+  // these minimums. min_object_timeout is the shared constant the allocation GC
+  // worker derives its grace from, so the advertised value and what the gateway
+  // enforces cannot drift apart.
+  min_object_timeout: MIN_OBJECT_TIMEOUT,
   min_presigned_url_timeout: '30:0',
   event_stream_mechanisms: [{ name: 'webhooks' }],
   // Image build time (see Dockerfile). Omitted when not built via Docker.

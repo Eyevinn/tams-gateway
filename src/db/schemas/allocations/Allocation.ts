@@ -40,9 +40,46 @@ export const CutoverMarker = Type.Object({
 
 export const DBCutoverMarker = Type.Intersect([CutoverMarker, DBProperties]);
 
-// A document in the allocations database is either an allocation record (keyed
-// by object_id) or the single cutover marker (keyed by CUTOVER_MARKER_ID).
-export const AllocationDoc = Type.Union([DBAllocation, DBCutoverMarker]);
+// The single allocation-GC lease is stored in the allocations database under
+// this reserved _id. Like the cutover marker it is slash-free, so it never
+// collides with an allocation record (object_ids always contain a slash), and
+// having no allocated_at field it is never returned by the GC sweep selector
+// (which is backed by the allocated_at index).
+export const GC_LEASE_ID = 'gc_lease';
+
+// The allocation GC worker holds this single lease so only one instance sweeps
+// at a time. owner is the holder's per-process id; lease_expiry (ISO-8601) is
+// when another instance may take it over. See allocationGcWorker.ts and the
+// deletion worker's per-request lease it mirrors.
+export const GcLease = Type.Object({
+  owner: Type.String(),
+  lease_expiry: Type.String()
+});
+
+export const DBGcLease = Type.Intersect([GcLease, DBProperties]);
+
+export type DBGcLeaseDoc = Static<typeof DBGcLease>;
+
+// Build the persisted GC lease document.
+export const buildGcLease = (
+  owner: string,
+  leaseExpiry: string,
+  rev?: string
+): DBGcLeaseDoc => ({
+  _id: GC_LEASE_ID,
+  ...(rev ? { _rev: rev } : {}),
+  owner,
+  lease_expiry: leaseExpiry
+});
+
+// A document in the allocations database is an allocation record (keyed by
+// object_id), the single cutover marker (CUTOVER_MARKER_ID), or the single GC
+// lease (GC_LEASE_ID).
+export const AllocationDoc = Type.Union([
+  DBAllocation,
+  DBCutoverMarker,
+  DBGcLease
+]);
 
 export type AllocationDocType = Static<typeof AllocationDoc>;
 

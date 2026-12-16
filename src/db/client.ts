@@ -60,6 +60,17 @@ export const SEGMENTS_OBJECT_INDEX = {
   name: 'object-id'
 };
 
+// Mango index backing the allocation GC worker's sweep: it selects expired
+// allocation records (selector { allocated_at: { $lte: threshold } }) to
+// reclaim. Only documents that carry allocated_at are indexed, so the cutover
+// marker and the GC lease (neither has the field) are never returned. Without
+// this index that sweep is a full scan of the allocations database every 5
+// minutes.
+export const ALLOCATIONS_ALLOCATED_AT_INDEX = {
+  ddoc: 'allocations-allocated-at-index',
+  name: 'allocated-at'
+};
+
 // Mango index backing the deletion worker's status scan: it polls for
 // non-terminal requests (selector { status: { $in: ['created', 'started'] } })
 // to claim and resume. Without this index that scan is a full database scan of
@@ -141,6 +152,12 @@ export const initDatabases = async (retries = 5, delayMs = 2000) => {
         index: { fields: ['status'] },
         ddoc: DELETION_REQUESTS_STATUS_INDEX.ddoc,
         name: DELETION_REQUESTS_STATUS_INDEX.name,
+        type: 'json'
+      });
+      await allocationsClient.createIndex({
+        index: { fields: ['allocated_at'] },
+        ddoc: ALLOCATIONS_ALLOCATED_AT_INDEX.ddoc,
+        name: ALLOCATIONS_ALLOCATED_AT_INDEX.name,
         type: 'json'
       });
       return;
