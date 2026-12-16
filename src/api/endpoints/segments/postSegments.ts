@@ -13,19 +13,22 @@ import { recordSegments } from '../../utils/liveEdge';
 import { notifySegments } from '../../utils/segmentNotifier';
 import { StepTimer } from '../../utils/stepTimer';
 import { drainPending, trackPending } from '../../utils/pendingWork';
+import {
+  MIN_OBJECT_TIMEOUT_SEC,
+  GC_SWEEP_INTERVAL_SEC
+} from '../../utils/minObjectTimeout';
 import Logger from '../../../utils/Logger';
 
 // Longest shutdown waits for in-flight webhook deliveries.
 const SHUTDOWN_WEBHOOK_WAIT_MS = 5000;
 
 // Cutover window inputs (issue #126, triage point 1). min_object_timeout is the
-// value advertised at GET /service (getService.ts, '300:0' = 300s); one
-// garbage-collection sweep interval is the period of the stale-record GC added
-// by issue #127. An object with no allocation record and no existing
-// registration is accepted only while now is within the window below of the
-// cutover marker, so objects allocated just before the upgrade still register.
-const MIN_OBJECT_TIMEOUT_SEC = 300;
-const GC_SWEEP_INTERVAL_SEC = 300;
+// value advertised at GET /service, and the GC sweep interval is the period of
+// the stale-record GC added by issue #127; both come from the shared
+// minObjectTimeout constants so the window matches the GC worker's grace. An
+// object with no allocation record and no existing registration is accepted only
+// while now is within the window below of the cutover marker, so objects
+// allocated just before the upgrade still register.
 
 // Length of the post-upgrade cutover window, in ms. The max of the object
 // timeout plus a GC sweep (an object could legitimately be registered that
