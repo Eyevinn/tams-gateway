@@ -191,6 +191,55 @@ describe('allocation GC worker', () => {
     expect(deleteS3).not.toHaveBeenCalledWith([CUTOVER_MARKER_ID]);
   });
 
+  it('skips reserved and malformed docs even if the sweep selector returns them, and still terminates', async () => {
+    // The real allocated_at index never surfaces the cutover marker, the lease,
+    // a _design doc, or a record missing object_id/allocated_at. Here the mocked
+    // find DOES return all of them, so the code guard (isReclaimable) rather than
+    // the mock is what must protect them. Without the guard the cutover marker
+    // would be destroyed and deleteS3Objects called with a missing object_id.
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    allocations = new FakeAllocations([
+      { _id: CUTOVER_MARKER_ID, _rev: '1-m', created_at: 123 },
+      {
+        _id: GC_LEASE_ID,
+        _rev: '9-old',
+        owner: 'crashed-instance',
+        lease_expiry: new Date(Date.now() - 60_000).toISOString()
+      },
+      { _id: '_design/allocations', _rev: '1-d' },
+      // Malformed record: numeric allocated_at but no object_id, the exact shape
+      // that would make deleteS3Objects([undefined]) if it were not skipped.
+      {
+        _id: 'bucket/malformed',
+        _rev: '1-bad',
+        flow_id: 'flow-x',
+        allocated_at: Date.now() - GRACE_MS - 60_000
+      },
+      makeRecord() // the single genuine, expired allocation record
+    ]);
+    // Unlike the real index, return every stored document (reserved + malformed
+    // included), reflecting deletions so the drain can terminate naturally.
+    allocations.find = vi.fn(async () => ({
+      docs: [...allocations.docs.values()]
+    }));
+    const worker = await loadWorker();
+    await worker.__sweepOnce();
+
+    // Only the genuine record is reclaimed: its record and object are gone.
+    expect(allocations.docs.has('bucket/obj-1')).toBe(false);
+    // The reserved and malformed docs all survive, never destroyed.
+    expect(allocations.docs.has(CUTOVER_MARKER_ID)).toBe(true);
+    expect(allocations.docs.has(GC_LEASE_ID)).toBe(true);
+    expect(allocations.docs.has('_design/allocations')).toBe(true);
+    expect(allocations.docs.has('bucket/malformed')).toBe(true);
+    // deleteS3Objects is only ever called with the genuine object id, never with
+    // a reserved id or a missing object_id.
+    expect(deleteS3.mock.calls.map((c) => c[0])).toEqual([['bucket/obj-1']]);
+    // The sweep terminated rather than spinning on the un-reclaimable docs.
+    expect(allocations.find.mock.calls.length).toBeLessThanOrEqual(2);
+    logSpy.mockRestore();
+  });
+
   it('does not sweep when another instance holds an unexpired lease', async () => {
     const future = new Date(Date.now() + 60_000).toISOString();
     allocations = new FakeAllocations([

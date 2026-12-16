@@ -30,6 +30,7 @@
 import { v4 as uuidv4 } from 'uuid';
 import { allocationsClient, segmentsClient } from '../../db/client';
 import {
+  CUTOVER_MARKER_ID,
   GC_LEASE_ID,
   buildGcLease,
   DBAllocationDoc,
@@ -78,6 +79,37 @@ const isLease = (doc: unknown): doc is DBGcLeaseDoc =>
   typeof doc === 'object' &&
   doc !== null &&
   typeof (doc as { lease_expiry?: unknown }).lease_expiry === 'string';
+
+// The documents in the allocations database that are never allocation records
+// and must never be reclaimed: the #126 cutover marker and this worker's own
+// sweep lease.
+const RESERVED_IDS: ReadonlySet<string> = new Set([
+  CUTOVER_MARKER_ID,
+  GC_LEASE_ID
+]);
+
+// Is a document returned by the sweep a genuine, reclaimable allocation record?
+// The allocated_at index already excludes the reserved documents, so this is
+// defence in depth behind that selector: skip the cutover marker, the GC lease,
+// any CouchDB _design doc, and any record missing a non-empty string object_id
+// or a numeric allocated_at. Without it, a selector change that ever surfaced
+// the cutover marker would delete it and then call deleteS3Objects with a
+// missing object_id.
+const isReclaimable = (doc: unknown): doc is DBAllocationDoc => {
+  if (typeof doc !== 'object' || doc === null) return false;
+  const d = doc as {
+    _id?: unknown;
+    object_id?: unknown;
+    allocated_at?: unknown;
+  };
+  if (typeof d._id !== 'string') return false;
+  if (RESERVED_IDS.has(d._id) || d._id.startsWith('_design/')) return false;
+  return (
+    typeof d.object_id === 'string' &&
+    d.object_id.length > 0 &&
+    typeof d.allocated_at === 'number'
+  );
+};
 
 // Acquire (or renew) the sweep lease. Returns true when this instance holds it.
 // An unexpired lease owned by another instance blocks the sweep; an expired
@@ -167,9 +199,11 @@ const reclaimExpired = async (rec: DBAllocationDoc): Promise<boolean> => {
 };
 
 // Run one full sweep: drain batches of expired records while progress is made.
-// A batch of only non-deletable records (all aborted by a concurrent
-// registration) stops the drain so the sweep never spins; the next scheduled
-// sweep re-reads them fresh.
+// A batch of only non-deletable records stops the drain so the sweep never
+// spins; the next scheduled sweep re-reads them fresh. "Non-deletable" covers
+// both a record aborted by a concurrent registration and a document skipped by
+// isReclaimable (a reserved or malformed doc): neither counts as progress, so a
+// batch made only of skipped docs terminates the drain.
 const sweepExpired = async (now: number): Promise<void> => {
   const threshold = now - GRACE_MS;
   for (;;) {
@@ -179,6 +213,7 @@ const sweepExpired = async (now: number): Promise<void> => {
     let progressed = false;
     for (const rec of expired) {
       if (stopped) return;
+      if (!isReclaimable(rec)) continue; // never delete a reserved/malformed doc
       if (await reclaimExpired(rec)) progressed = true;
     }
     if (!progressed) return;
