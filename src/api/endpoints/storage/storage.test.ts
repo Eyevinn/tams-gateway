@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi, Mock } from 'vitest';
 import fastify, { FastifyInstance } from 'fastify';
 import { TypeBoxTypeProvider } from '@fastify/type-provider-typebox';
 
@@ -13,8 +13,16 @@ vi.mock('../../utils/createS3URL', () => ({
   )
 }));
 
+// Allocation records are written in one bulk request; no network in tests.
+vi.mock('../../../db/client', () => ({
+  allocationsClient: { bulk: vi.fn().mockResolvedValue([]) }
+}));
+
 import postStorage from './postStorage';
 import createS3URL from '../../utils/createS3URL';
+import { allocationsClient } from '../../../db/client';
+
+const allocBulk = (allocationsClient as unknown as { bulk: Mock }).bulk;
 
 const build = (): FastifyInstance => {
   const app = fastify().withTypeProvider<TypeBoxTypeProvider>();
@@ -33,6 +41,8 @@ describe('postStorage', () => {
     process.env.S3_BUCKET = 'tams-bucket';
     delete process.env.S3_PUT_URL_TTL;
     vi.mocked(createS3URL).mockClear();
+    allocBulk.mockClear();
+    allocBulk.mockResolvedValue([]);
   });
 
   afterEach(() => {
@@ -147,6 +157,47 @@ describe('postStorage', () => {
     expect(createS3URL).toHaveBeenCalledWith('PUT', expect.any(String), {
       expiresIn: 3600
     });
+    await app.close();
+  });
+
+  it('writes one allocation record per object in a single bulk request', async () => {
+    // Acceptance criterion 1 (issue #126): POST /flows/{id}/storage with limit N
+    // writes N allocation records (object_id, flow_id, allocated_at) at once.
+    const before = Date.now();
+    const app = build();
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-7/storage',
+      payload: { limit: 3 }
+    });
+    expect(res.statusCode).toBe(201);
+    const returned = res
+      .json()
+      .media_objects.map((m: { object_id: string }) => m.object_id);
+    expect(allocBulk).toHaveBeenCalledTimes(1);
+    const docs = allocBulk.mock.calls[0][0].docs;
+    expect(docs).toHaveLength(3);
+    for (const doc of docs) {
+      expect(doc.flow_id).toBe('flow-7');
+      // Keyed by object_id, and the record carries the same object_id.
+      expect(doc._id).toBe(doc.object_id);
+      expect(returned).toContain(doc.object_id);
+      expect(doc.allocated_at).toBeGreaterThanOrEqual(before);
+      expect(doc.allocated_at).toBeLessThanOrEqual(Date.now());
+    }
+    await app.close();
+  });
+
+  it('writes no allocation record when limit is 0', async () => {
+    const app = build();
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-7/storage',
+      payload: { limit: 0 }
+    });
+    expect(res.statusCode).toBe(201);
+    expect(res.json().media_objects).toHaveLength(0);
+    expect(allocBulk).not.toHaveBeenCalled();
     await app.close();
   });
 

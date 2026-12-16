@@ -5,6 +5,9 @@ import { Storage } from '../../../db/schemas/storage/Storage';
 import { v4 as uuidv4 } from 'uuid';
 import createS3URL from '../../utils/createS3URL';
 import { DEFAULT_S3_PUT_URL_TTL } from '../../../config';
+import { allocationsClient } from '../../../db/client';
+import { buildAllocation } from '../../../db/schemas/allocations/Allocation';
+import withCouchRetry from '../../../db/withCouchRetry';
 
 const PostStorageErrorBody = Type.Intersect([
   ErrorResponse,
@@ -73,6 +76,7 @@ const postStorage: FastifyPluginCallback = (fastify, _, next) => {
     Reply: Static<typeof PostStorageReply | typeof PostStorageErrorBody>;
     Params: Static<typeof PostStorageParams>;
   }>('/flows/:id/storage', opts, async (request, reply) => {
+    const { id } = request.params;
     const bucket = process.env.S3_BUCKET as string;
     const limit = request.body.limit ?? DEFAULT_LIMIT;
     const contentType = request.body.content_type ?? DEFAULT_CONTENT_TYPE;
@@ -91,6 +95,19 @@ const postStorage: FastifyPluginCallback = (fastify, _, next) => {
           'content-type': contentType
         }
       });
+    }
+
+    // Record an allocation for each object this flow is now entitled to register
+    // as a segment (issue #126). One bulk request for the whole batch. The write
+    // must succeed before the URLs are handed out: without the record the client
+    // would upload and then be rejected at registration, so a failure here fails
+    // the allocation rather than returning unusable URLs.
+    if (media_objects.length > 0) {
+      const allocatedAt = Date.now();
+      const docs = media_objects.map((m) =>
+        buildAllocation(m.object_id, id, allocatedAt)
+      );
+      await withCouchRetry(() => allocationsClient.bulk({ docs }));
     }
 
     // Per the TAMS spec, allocated storage locations are returned with 201.
