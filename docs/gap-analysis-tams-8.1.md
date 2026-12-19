@@ -85,7 +85,7 @@ Verified against `src/api/api.ts` and `spec/interop-baseline.json`.
 - `GET /flows/{id}/segments` omits some spec query params (`object_id`,
   `presigned`, `accept_get_urls`, `accept_storage_ids`, `verbose_storage`,
   `include_object_timerange`) and the `get_urls` items omit `presigned`/`label`.
-- The segment object omits `ts_offset`, `last_duration`, `key_frame_count`.
+- The segment object omits `last_duration`, `key_frame_count`.
 
 ## 4. HLS output assessment
 

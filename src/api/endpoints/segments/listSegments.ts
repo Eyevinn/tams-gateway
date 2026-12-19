@@ -307,6 +307,10 @@ const listSegments: FastifyPluginCallback = (fastify, _, next) => {
           timerange: doc.timerange,
           sample_count: doc.sample_count,
           sample_offset: doc.sample_offset,
+          // Opaque signed Timestamp stored verbatim at registration; returned only
+          // when it was set, so a segment stored without it stays omitted (the
+          // spec assumes 0:0 when absent).
+          ...(doc.ts_offset !== undefined ? { ts_offset: doc.ts_offset } : {}),
           get_urls: [{ url: await createS3URL('GET', doc.object_id) }]
         }))
       )
