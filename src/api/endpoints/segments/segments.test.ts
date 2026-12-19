@@ -1266,3 +1266,139 @@ describe('listSegments window lookup', () => {
     await app.close();
   });
 });
+
+describe('ts_offset round-trip (#165)', () => {
+  const TS_OFFSET = '1797682355:123456789';
+
+  beforeEach(() => {
+    mockClient.bulk.mockImplementation(async ({ docs }) => bulkOk(docs));
+  });
+
+  it('stores ts_offset on the segment document when registered', async () => {
+    const app = buildApp(postSegments);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/segments',
+      payload: {
+        object_id: 'bucket/obj-1',
+        timerange: '[0:0_10:0)',
+        ts_offset: TS_OFFSET
+      }
+    });
+
+    expect(res.statusCode).toBe(201);
+    expect(mockClient.bulk.mock.calls[0][0].docs[0].ts_offset).toBe(TS_OFFSET);
+    await app.close();
+  });
+
+  it('stores a negative ts_offset verbatim (opaque signed timestamp)', async () => {
+    const app = buildApp(postSegments);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/segments',
+      payload: {
+        object_id: 'bucket/obj-1',
+        timerange: '[0:0_10:0)',
+        ts_offset: '-100:0'
+      }
+    });
+
+    expect(res.statusCode).toBe(201);
+    expect(mockClient.bulk.mock.calls[0][0].docs[0].ts_offset).toBe('-100:0');
+    await app.close();
+  });
+
+  it('stores no ts_offset when the field is omitted', async () => {
+    const app = buildApp(postSegments);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/segments',
+      payload: { object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' }
+    });
+
+    expect(res.statusCode).toBe(201);
+    expect(mockClient.bulk.mock.calls[0][0].docs[0].ts_offset).toBeUndefined();
+    await app.close();
+  });
+
+  it.each(['1:2:3', '01:0', '1:1234567890', 'abc'])(
+    'rejects a malformed ts_offset %j with 400 at body validation',
+    async (badOffset) => {
+      const app = buildApp(postSegments);
+      const res = await app.inject({
+        method: 'POST',
+        url: '/flows/flow-1/segments',
+        payload: {
+          object_id: 'bucket/obj-1',
+          timerange: '[0:0_10:0)',
+          ts_offset: badOffset
+        }
+      });
+
+      // The body schema's Timestamp pattern rejects it before the handler runs.
+      expect(res.statusCode).toBe(400);
+      expect(mockClient.bulk).not.toHaveBeenCalled();
+      await app.close();
+    }
+  );
+
+  it('returns ts_offset from GET when the stored segment has one', async () => {
+    mockWindowFind({
+      docs: [
+        {
+          object_id: 'bucket/obj-1',
+          timerange: '[0:0_10:0)',
+          ts_offset: TS_OFFSET
+        }
+      ]
+    });
+
+    const app = buildApp(listSegments);
+    const res = await app.inject({
+      method: 'GET',
+      url: '/flows/flow-1/segments?timerange=[5:0_15:0)'
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()[0].ts_offset).toBe(TS_OFFSET);
+    await app.close();
+  });
+
+  it('returns a negative ts_offset from GET verbatim', async () => {
+    mockWindowFind({
+      docs: [
+        {
+          object_id: 'bucket/obj-1',
+          timerange: '[0:0_10:0)',
+          ts_offset: '-100:0'
+        }
+      ]
+    });
+
+    const app = buildApp(listSegments);
+    const res = await app.inject({
+      method: 'GET',
+      url: '/flows/flow-1/segments?timerange=[5:0_15:0)'
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()[0].ts_offset).toBe('-100:0');
+    await app.close();
+  });
+
+  it('omits ts_offset from GET when the stored segment has none', async () => {
+    mockWindowFind({
+      docs: [{ object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' }]
+    });
+
+    const app = buildApp(listSegments);
+    const res = await app.inject({
+      method: 'GET',
+      url: '/flows/flow-1/segments?timerange=[5:0_15:0)'
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()[0]).not.toHaveProperty('ts_offset');
+    await app.close();
+  });
+});
