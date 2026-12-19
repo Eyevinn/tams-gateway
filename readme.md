@@ -13,13 +13,13 @@
 ## Requirements
 
 Node.js >= 20 ( LTS )  
-A couchDB database (https://app.osaas.io/dashboard/service/apache-couchdb)  
-An S3 Storage (https://app.osaas.io/dashboard/service/minio-minio)
+A couchDB database (https://www.liivo.ai/service/apache-couchdb.html)  
+An S3 Storage (https://www.liivo.ai/service/minio-minio.html)
 
 ## Deploy on Open Source Cloud
 
 TAMS Gateway is available as a managed service on
-[Eyevinn Open Source Cloud](https://app.osaas.io/dashboard/service/eyevinn-tams-gateway),
+[Eyevinn Open Source Cloud](https://www.liivo.ai/service/eyevinn-tams-gateway.html),
 so you can run it without setting up a local environment.
 
 ### Option 1: One-click solution (recommended)
@@ -36,8 +36,8 @@ gateway and is the recommended path.
 If you prefer to provision the pieces yourself, the gateway needs two backing
 services, which you also run on Open Source Cloud:
 
-- A CouchDB database (https://app.osaas.io/dashboard/service/apache-couchdb) for the segment index.
-- An S3-compatible bucket on MinIO (https://app.osaas.io/dashboard/service/minio-minio) for the media segments. The `S3_BUCKET` must already exist.
+- A CouchDB database (https://www.liivo.ai/service/apache-couchdb.html) for the segment index.
+- An S3-compatible bucket on MinIO (https://www.liivo.ai/service/minio-minio.html) for the media segments. The `S3_BUCKET` must already exist.
 
 Create those two first, then deploy the gateway and point it at them with the
 same environment variables shown below. When the gateway runs behind the OSC
@@ -388,7 +388,7 @@ Read our blogs and articles here:
 
 - [Developer blogs](https://dev.to/video)
 - [Medium](https://eyevinntechnology.medium.com)
-- [OSC](https://www.osaas.io)
+- [OSC](https://www.liivo.ai/)
 - [LinkedIn](https://www.linkedin.com/company/eyevinn/)
 
 Want to know more about Eyevinn, contact us at info@eyevinn.se!
