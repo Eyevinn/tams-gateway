@@ -22,6 +22,9 @@ jobs:
     name: Sync fork (${{ inputs.environment || 'prod' }})
     runs-on: ubuntu-latest
     # --wait follows the rebuild of the catalog image, which takes a few minutes.
+    # The retry below adds at most 30s + 60s of backoff plus two extra sync-fork
+    # runs. If the attempts do not fit this budget, GitHub cancels the job at 15
+    # minutes, the run fails red, and no further attempts are made.
     timeout-minutes: 15
     concurrency:
       group: sync-fork-${{ inputs.environment || 'prod' }}
@@ -41,8 +44,74 @@ jobs:
       # looks the repository up in the service catalog, and that call rejects the sync-fork
       # API key ("invalid authorization header") while the job still ends green. The URL
       # form goes straight to the maker service, and --wait makes a failed sync fail the job.
+      #
+      # Retry on network-level failures only. The OSC CLI surfaces an undici network
+      # failure as `TypeError: fetch failed`; @osaas/client-core createFetch rethrows it
+      # as a FetchError with message "fetch failed" (client-core lib/fetch.js:43,47-49),
+      # and the sync-fork action prints that message and exits non-zero
+      # (@osaas/cli src/admin/cmd.ts:485-486). HTTP errors (401/403/other 4xx) instead
+      # carry the server's message and an httpCode (lib/fetch.js:5-19), never the string
+      # "fetch failed", so an authorization or validation error is not retried. Each
+      # `admin sync-fork --repository-url` call POSTs to /sync-fork and starts a fresh
+      # sync job (src/admin/syncfork.ts:52-68), so a retry is only safe when the start
+      # call itself failed: the action prints "Sync fork job started (jobId: ...)"
+      # (src/admin/cmd.ts:393) only after that POST returns. If we see that line the job
+      # already started and the failure was in the status/wait phase, so we do not retry
+      # (a repeat would start a second job); if we do not see it, no job started yet and
+      # the network failure is safe to retry.
       - name: Trigger sync fork
         env:
           OSC_ACCESS_TOKEN: unused
           OSC_API_KEY: ${{ secrets.OSC_API_KEY }}
-        run: osc --env "${{ inputs.environment || 'prod' }}" admin sync-fork --repository-url https://github.com/Eyevinn/tams-gateway --wait
+          # Passed via env (not ${{ }} interpolation) so the command stays injection-safe.
+          # The value is the choice input already validated by "Validate environment".
+          ENVIRONMENT: ${{ inputs.environment || 'prod' }}
+        run: |
+          set -o pipefail
+
+          repo_url="https://github.com/Eyevinn/tams-gateway"
+          max_attempts=3
+          # No wait before attempt 1, 30s before attempt 2, 60s before attempt 3.
+          waits="0 30 60"
+
+          attempt=1
+          for wait_s in $waits; do
+            if [ "$wait_s" -gt 0 ]; then
+              echo "Waiting ${wait_s}s before attempt ${attempt}/${max_attempts}..."
+              sleep "$wait_s"
+            fi
+
+            echo "=== sync-fork attempt ${attempt}/${max_attempts} (env: ${ENVIRONMENT}) ==="
+            out_file="$(mktemp)"
+            set +e
+            osc --env "$ENVIRONMENT" admin sync-fork --repository-url "$repo_url" --wait 2>&1 | tee "$out_file"
+            code=${PIPESTATUS[0]}
+            set -e
+            echo "Attempt ${attempt} exit code: ${code}"
+
+            if [ "$code" -eq 0 ]; then
+              echo "Sync fork succeeded on attempt ${attempt}."
+              exit 0
+            fi
+
+            # Only network-level failures ("fetch failed") are retryable. Authorization
+            # and validation errors fail at once.
+            if ! grep -qi "fetch failed" "$out_file"; then
+              echo "Non-network error (authorization/validation/other); failing without retry."
+              exit "$code"
+            fi
+
+            # Network failure. Retry only when the start call itself failed, i.e. no sync
+            # job was confirmed. If a job already started, a repeat would start a second
+            # one, so fail instead.
+            if grep -q "Sync fork job started" "$out_file"; then
+              echo "Network error after the sync job had already started; not retrying to avoid a second job."
+              exit "$code"
+            fi
+
+            echo "Network-level error before the sync job started."
+            attempt=$((attempt + 1))
+          done
+
+          echo "All ${max_attempts} attempts failed with network-level errors."
+          exit 1
