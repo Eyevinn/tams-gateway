@@ -207,7 +207,7 @@ const runAllocationGuard = async (
 
   // One segments $in query for the misses only: an object already registered as
   // a segment in ANY flow is allowed cross-flow reuse. Backed by
-  // SEGMENTS_OBJECT_INDEX, the same selector reclaimObjects relies on.
+  // SEGMENTS_OBJECT_INDEX.
   const referencing = await withCouchRetry(() =>
     segmentsClient.find({
       selector: { object_id: { $in: noRecord } },
