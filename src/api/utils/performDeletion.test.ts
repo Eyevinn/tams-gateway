@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, vi, type Mock } from 'vitest';
 
 vi.mock('../../db/client', () => ({
-  segmentsClient: { find: vi.fn(), bulk: vi.fn() },
+  segmentsClient: { find: vi.fn(), bulk: vi.fn(), view: vi.fn() },
   flowsClient: { get: vi.fn(), destroy: vi.fn() }
 }));
 vi.mock('../../db/withCouchRetry', () => ({
@@ -29,7 +29,11 @@ import reclaimSourceIfOrphaned from './reclaimSource';
 import performDeletion from './performDeletion';
 import { DeletionRequestDoc } from '../../db/schemas/deletion-requests/DeletionRequest';
 
-const segments = segmentsClient as unknown as { find: Mock; bulk: Mock };
+const segments = segmentsClient as unknown as {
+  find: Mock;
+  bulk: Mock;
+  view: Mock;
+};
 const flows = flowsClient as unknown as { get: Mock; destroy: Mock };
 const s3Delete = deleteS3Objects as unknown as Mock;
 const notify = notifyWebhooks as unknown as Mock;
@@ -46,17 +50,13 @@ const seg = (n: number, object_id = `bucket/obj-${n}`) => ({
   ts_end: ts(n + 1)
 });
 
-// A find implementation that serves the flow_id delete-loop one page per call
-// (deleted docs drop out, so we advance through `pages`), and answers the
-// reclaim reference check (selector.object_id) with no surviving references.
+// A find implementation that serves the delete-loop one page per call (deleted
+// docs drop out, so we advance through `pages`). The reclaim reference check
+// (segmentsClient.view) finds no surviving references.
 const scriptPages = (pages: Record<string, unknown>[][]) => {
   let call = 0;
-  segments.find.mockImplementation(
-    async (q: { selector: { object_id?: string } }) => {
-      if ('object_id' in q.selector) return { docs: [] };
-      return { docs: pages[call++] ?? [] };
-    }
-  );
+  segments.find.mockImplementation(async () => ({ docs: pages[call++] ?? [] }));
+  segments.view.mockResolvedValue({ rows: [] });
 };
 
 const flowDoc = (): DeletionRequestDoc => ({
@@ -103,6 +103,30 @@ describe('performDeletion (per-batch delete + reclaim)', () => {
     expect(segments.bulk.mock.invocationCallOrder[0]).toBeLessThan(
       s3Delete.mock.invocationCallOrder[0]
     );
+  });
+
+  it.each([
+    [
+      'constrains ts_start for a whole flow, so that an index serves it',
+      {},
+      { flow_id: 'flow-1', ts_start: { $gt: null } }
+    ],
+    [
+      'leaves a timerange selector alone',
+      { timerange_to_delete: '_4:0)' },
+      { flow_id: 'flow-1', ts_end: { $lte: ts(4) } }
+    ],
+    [
+      'leaves an object_id selector alone',
+      { object_id_filter: 'bucket/obj-1' },
+      { flow_id: 'flow-1', object_id: 'bucket/obj-1' }
+    ]
+  ])('%s', async (_, request, selector) => {
+    scriptPages([[]]);
+
+    await performDeletion({ ...flowDoc(), ...request });
+
+    expect(segments.find.mock.calls[0][0].selector).toEqual(selector);
   });
 
   it('destroys the flow doc and emits flows/deleted only after all batches', async () => {

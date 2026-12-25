@@ -6,51 +6,71 @@
 // removed from the store. Shared by deleteFlow and deleteSegments.
 
 import { segmentsClient } from '../../db/client';
+import { SEGMENTS_OBJECT_INDEX } from '../../db/indexes';
 import deleteS3Objects from './deleteS3Objects';
 import Logger from '../../utils/Logger';
 import withCouchRetry from '../../db/withCouchRetry';
 
-// How many object_ids to check per $in query. One round resolves the whole
-// batch when none are still referenced (the common case once a flow's own
-// segments are deleted); otherwise a few rounds as referenced ids drop out.
+// How many object_ids to look up per query.
 const RECLAIM_BATCH = 1000;
+
+// Most rows one lookup may return, sent explicitly so that a response shorter
+// than this is known to be complete. (With no limit, CouchDB would silently
+// apply a lower configured query_limit; an explicit limit above it is an
+// error.) Well above RECLAIM_BATCH, so one lookup normally resolves a batch even
+// when its objects are referenced by several flows.
+const LOOKUP_LIMIT = 10_000;
 
 const findUnreferencedObjects = async (
   objectIds: string[]
 ): Promise<string[]> => {
   const unreferenced: string[] = [];
-  // Batched reference check (one query for up to RECLAIM_BATCH objects instead
-  // of one per object). For each batch we keep a `remaining` set of candidates
-  // and ask for ANY surviving segment that references one of them ($in, backed
-  // by SEGMENTS_OBJECT_INDEX; deleted segments are already excluded from Mango
-  // results). Every returned segment proves its object_id is still referenced,
-  // so we drop that id from `remaining`.
+  // SEGMENTS_OBJECT_INDEX is queried as a view, with one key per object_id,
+  // rather than through Mango: Mango cannot turn $in into index ranges, so it
+  // reads the whole index for every batch. The index has a row per (non-deleted)
+  // segment, keyed [object_id], and the view query brings it up to date first,
+  // just as a Mango query does.
   //
   // Safety invariant (no live object is ever wrongly reclaimed): an object_id is
-  // declared unreferenced ONLY when a query whose $in still INCLUDED it returns
-  // zero docs, i.e. no segment references any id in the set. A page `limit` can
-  // therefore never cause a referenced object to be reclaimed; in the worst case
-  // a crowded result just costs another round. Termination: a non-empty result
-  // removes at least one id from `remaining`, so it strictly shrinks.
+  // declared unreferenced ONLY when a complete response to a lookup that still
+  // INCLUDED it has no row for it. A response that fills the limit may be cut
+  // short, so it only rules ids out and the rest are looked up again. Anything
+  // other than a well-formed response throws, and nothing is reclaimed.
   for (let i = 0; i < objectIds.length; i += RECLAIM_BATCH) {
     const remaining = new Set(objectIds.slice(i, i + RECLAIM_BATCH));
     while (remaining.size > 0) {
-      const ids = [...remaining];
-      const referencing = await withCouchRetry(() =>
-        segmentsClient.find({
-          selector: { object_id: { $in: ids } },
-          fields: ['object_id'],
-          limit: ids.length
-        })
+      const before = remaining.size;
+      const res = await withCouchRetry(() =>
+        segmentsClient.view<null>(
+          SEGMENTS_OBJECT_INDEX.ddoc,
+          SEGMENTS_OBJECT_INDEX.name,
+          {
+            // Index keys are arrays; a bare string would match nothing.
+            keys: [...remaining].map((id) => [id]),
+            reduce: false,
+            limit: LOOKUP_LIMIT
+          }
+        )
       );
-      if (referencing.docs.length === 0) {
-        // No surviving segment references any remaining id: all reclaimable.
+      // nano resolves with '' when CouchDB fails part-way through a 200 response
+      // and the JSON is cut off.
+      if (!Array.isArray(res?.rows)) {
+        throw new Error('Malformed response to the object reference lookup');
+      }
+      for (const row of res.rows) {
+        const objectId = (row.key as unknown as [string])[0];
+        remaining.delete(objectId);
+      }
+      if (res.rows.length < LOOKUP_LIMIT) {
+        // Complete: no surviving segment references any remaining id.
         for (const id of remaining) unreferenced.push(id);
         break;
       }
-      for (const doc of referencing.docs) {
-        const objectId = (doc as { object_id?: string }).object_id;
-        if (objectId) remaining.delete(objectId);
+      // CouchDB matches keys by collation, so a row can carry an id that is
+      // equivalent to a requested one but not identical. Stop rather than loop
+      // if a full response holds nothing else.
+      if (remaining.size === before) {
+        throw new Error('Object reference lookup made no progress');
       }
     }
   }

@@ -55,6 +55,12 @@ const buildSelector = (doc: DeletionRequestDoc): MangoSelector => {
   if (doc.object_id_filter) {
     selector.object_id = doc.object_id_filter;
   }
+  if (Object.keys(selector).length === 1) {
+    // Mango only uses an index when the selector constrains all of its fields,
+    // so flow_id alone would scan the whole database for every batch. Every
+    // segment has a ts_start, so this matches the same segments.
+    selector.ts_start = { $gt: null };
+  }
   return selector;
 };
 
