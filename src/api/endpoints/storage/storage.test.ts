@@ -101,11 +101,45 @@ describe('postStorage', () => {
     });
     vi.unstubAllEnvs();
     expect(res.statusCode).toBe(201);
-    const call = vi.mocked(createS3URL).mock.lastCall;
+    const call = vi
+      .mocked(createS3URL)
+      .mock.calls.find(([method]) => method === 'PUT');
     expect(call?.[2]).toEqual({ expiresIn: 3600 });
     expect(call?.[3]?.endpoint).toBe('https://second.example.com');
     await app.close();
   });
+
+  it.each([
+    ['3600', 3600],
+    // The allocation GC may not reclaim the object sooner than this.
+    ['60', 600]
+  ])(
+    'returns a GET URL in the same store (PUT URL TTL %s s: lasts %i s)',
+    async (putTtl, expiresIn) => {
+      vi.stubEnv('S3_SECONDARY_ENDPOINT_URL', 'https://second.example.com');
+      vi.stubEnv('S3_PUT_URL_TTL', putTtl);
+      const app = build();
+      const res = await app.inject({
+        method: 'POST',
+        url: '/flows/flow-1/storage',
+        payload: { storage_id: SECONDARY_STORE_ID }
+      });
+      vi.unstubAllEnvs();
+      expect(res.statusCode).toBe(201);
+      const [object] = res.json().media_objects;
+      expect(object.get_url).toEqual({
+        url: `https://s3.example/${object.object_id}`,
+        storage_id: SECONDARY_STORE_ID
+      });
+      const call = vi
+        .mocked(createS3URL)
+        .mock.calls.find(([method]) => method === 'GET');
+      expect(call?.[1]).toBe(object.object_id);
+      expect(call?.[2]).toEqual({ expiresIn });
+      expect(call?.[3]?.endpoint).toBe('https://second.example.com');
+      await app.close();
+    }
+  );
 
   it.each([SECONDARY_STORE_ID, ''])(
     'rejects storage_id "%s", which is not configured, and records no allocation',

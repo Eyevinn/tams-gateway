@@ -10,6 +10,10 @@ import { DEFAULT_S3_PUT_URL_TTL } from '../../../config';
 import { allocationsClient } from '../../../db/client';
 import { buildAllocation } from '../../../db/schemas/allocations/Allocation';
 import withCouchRetry from '../../../db/withCouchRetry';
+import {
+  GC_SWEEP_INTERVAL_SEC,
+  MIN_OBJECT_TIMEOUT_SEC
+} from '../../utils/minObjectTimeout';
 
 const PostStorageErrorBody = Type.Intersect([
   ErrorResponse,
@@ -41,7 +45,8 @@ const PostStorageParams = Type.Object({
 const opts = {
   schema: {
     tags: ['Storage & Segments'],
-    description: 'Allocate media object storage and return presigned PUT URLs',
+    description:
+      'Allocate media object storage and return presigned PUT and GET URLs',
     body: PostStorageBody,
     response: {
       201: PostStorageReply
@@ -61,6 +66,11 @@ const s3PutUrlTtl = (): number =>
     ? Number(process.env.S3_PUT_URL_TTL)
     : DEFAULT_S3_PUT_URL_TTL;
 
+// The GET URL lasts as long as the PUT URL, and at least until the allocation GC
+// may reclaim an object that was never registered.
+const s3GetUrlTtl = (): number =>
+  Math.max(s3PutUrlTtl(), MIN_OBJECT_TIMEOUT_SEC + GC_SWEEP_INTERVAL_SEC);
+
 // Map a media object's content type to a file extension so new object keys
 // (and therefore their presigned GET URLs) carry one. ffmpeg 8's HLS demuxer
 // rejects segment URIs without a known extension by default. Unknown content
@@ -74,7 +84,8 @@ const EXTENSION_BY_CONTENT_TYPE: Record<string, string> = {
 // Allocate media objects in the pre-provisioned bucket (S3_BUCKET) and return
 // presigned PUT URLs. The bucket must already exist; the gateway never creates
 // buckets. object_id is `<bucket>/<key>` so the same value resolves to a GET
-// URL when segments are listed.
+// URL when segments are listed. Each object also carries a presigned GET URL, so
+// a client can check the upload before it registers a segment.
 const postStorage: FastifyPluginCallback = (fastify, _, next) => {
   fastify.post<{
     Body: Static<typeof PostStorageBody>;
@@ -107,6 +118,15 @@ const postStorage: FastifyPluginCallback = (fastify, _, next) => {
             store
           ),
           'content-type': contentType
+        },
+        get_url: {
+          url: await createS3URL(
+            'GET',
+            object_id,
+            { expiresIn: s3GetUrlTtl() },
+            store
+          ),
+          storage_id: store.id
         }
       });
     }

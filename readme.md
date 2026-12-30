@@ -204,7 +204,7 @@ The gateway exposes the TAMS resources:
 | `DELETE /flows/{id}`                                | Delete a flow and its segments                            |
 | `GET /sources`                                      | List sources                                              |
 | `GET /sources/{id}`                                 | Get a source                                              |
-| `POST /flows/{id}/storage`                          | Allocate storage and get presigned PUT URLs               |
+| `POST /flows/{id}/storage`                          | Allocate storage and get presigned PUT and GET URLs       |
 | `POST /flows/{id}/segments`                         | Register a segment for a flow                             |
 | `GET /flows/{id}/segments?timerange=[start_end)`    | List a flow's segments, optionally filtered by range      |
 | `DELETE /flows/{id}/segments?timerange=[start_end)` | Delete segments completely covered by the timerange       |
@@ -229,7 +229,9 @@ a presigned PUT URL for in a dedicated `allocations` database (keyed by
 `object_id`). `POST /flows/{id}/segments` then only registers an object this flow
 was allocated, or one already registered as a segment in another flow (allowed
 cross-flow reuse); the allocation record is removed when the object is
-registered. Objects allocated just before an upgrade to this behaviour have no
+registered. Each allocated object also has a `get_url` (gateway extension, not
+part of the TAMS spec), a presigned GET URL in the same store as its PUT URL, so a
+client can check an upload before it registers the segment. Objects allocated just before an upgrade to this behaviour have no
 record, so for a short cutover window after the `allocations` database is first
 created a record-less, never-registered object is still accepted.
 
