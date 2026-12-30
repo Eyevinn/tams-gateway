@@ -14,6 +14,7 @@ import {
 } from '../../utils/timerange';
 import {
   findWindowStart,
+  isEmptyRange,
   withLowerTsStart,
   WindowStart
 } from '../../utils/segmentWindow';
@@ -252,7 +253,11 @@ const listSegments: FastifyPluginCallback = (fastify, _, next) => {
 
     const max = limit ?? DEFAULT_LIMIT;
     // Fetch one extra row to detect a following page without a second query.
-    // A window that no segment ends after cannot hold any, so skip the query.
+    // Neither an empty window nor a ts_start range that matches nothing (a
+    // cursor outside the window's segments) is queried. See isEmptyRange.
+    const empty =
+      windowStart.empty ||
+      isEmptyRange(selector.ts_start as Record<string, string> | undefined);
     // The live edge (newest segments, no window, no page) can come from memory,
     // but only while the changes feed is healthy: if it is not connected or has
     // fallen behind, bypass the live edge and read CouchDB so answers stay
@@ -266,7 +271,7 @@ const listSegments: FastifyPluginCallback = (fastify, _, next) => {
       max + 1 <= CAP;
     const fromMemory = liveEdge ? serveLiveEdge(id, max + 1) : undefined;
     let result: { docs: Array<Static<typeof DBSegment>> };
-    if (windowStart.empty) {
+    if (empty) {
       result = { docs: [] };
     } else if (fromMemory) {
       timer.add('memory', 0);

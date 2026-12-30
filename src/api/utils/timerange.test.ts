@@ -123,7 +123,8 @@ describe('overlapBounds', () => {
       startBelow: toKey(15n * NS),
       startOp: '$lt',
       endAbove: toKey(5n * NS),
-      endOp: '$gt'
+      endOp: '$gt',
+      empty: false
     });
   });
 
@@ -157,6 +158,22 @@ describe('overlapBounds', () => {
     expect(overlapBounds('[5:0_').startBelow).toBeNull();
     expect(overlapBounds('_15:0)').endAbove).toBeNull();
   });
+
+  // AppNote 0008: a timerange is empty if it ends before it starts, or its
+  // start and end are equal and either is exclusive.
+  it.each(['()', '[15:0_15:0)', '(15:0_15:0]', '[15:0_10:0)'])(
+    'flags %s as empty',
+    (timerange) => {
+      expect(overlapBounds(timerange).empty).toBe(true);
+    }
+  );
+
+  it.each(['[15:0]', '[15:0_15:0]', '_', '[15:0_'])(
+    'does not flag %s as empty',
+    (timerange) => {
+      expect(overlapBounds(timerange).empty).toBe(false);
+    }
+  );
 
   it('imposes no constraint for an eternal query', () => {
     const bounds = overlapBounds('_');
