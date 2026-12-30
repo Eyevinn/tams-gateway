@@ -109,6 +109,16 @@ export const segmentKeys = (
   };
 };
 
+// A segment's end as written, for comparing with newer_than: ts_end is 1ns
+// later when the end is inclusive.
+export const writtenEndKey = (timerange: string): string => {
+  const { end } = parseTimeRange(timerange);
+  if (end === null) {
+    throw new Error(`Segment timerange "${timerange}" must be bounded`);
+  }
+  return toKey(end);
+};
+
 // Query-side overlap bounds for filtering segments against a requested range.
 //
 // Segments are stored as half-open ranges [ts_start, ts_end): ts_start is
