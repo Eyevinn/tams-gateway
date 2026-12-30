@@ -104,8 +104,8 @@ export const performDeletion = async (
 
     // 2) Reclaim THIS batch's now-unreferenced objects, before fetching the next
     //    batch. The batch's segments are already deleted (step 1), so they no
-    //    longer count as references. Best-effort: a failed object delete is
-    //    logged inside reclaimUnreferencedObjects, not thrown.
+    //    longer count as references. A store that fails to delete an object
+    //    does not fail the request; reclaimUnreferencedObjects keeps it to retry.
     const batchObjectIds: string[] = [];
     for (const d of batch.docs) {
       if (d.object_id) batchObjectIds.push(d.object_id);

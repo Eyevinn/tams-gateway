@@ -44,6 +44,25 @@ describe('getStorageBackends', () => {
     expect(backend.default_storage).toBe(true);
   });
 
+  it('lists the second store, which is not the default', async () => {
+    process.env.S3_SECONDARY_ENDPOINT_URL = 'https://second.example.com';
+    process.env.S3_SECONDARY_ACCESS_KEY_ID = 'AKIASECOND';
+    process.env.S3_SECONDARY_SECRET_ACCESS_KEY = 'secondsecretvalue';
+    const res = await buildApp().inject({
+      method: 'GET',
+      url: '/service/storage-backends'
+    });
+
+    const [first, second] = res.json();
+    expect(first.default_storage).toBe(true);
+    expect(second).toMatchObject({
+      provider: 'second.example.com',
+      region: 'auto',
+      default_storage: false
+    });
+    expect(second.id).not.toBe(first.id);
+  });
+
   it('derives the provider from a custom S3 endpoint host (e.g. MinIO)', async () => {
     process.env.S3_ENDPOINT_URL = 'https://minio.example.osaas.io';
     const res = await buildApp().inject({

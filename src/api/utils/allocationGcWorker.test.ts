@@ -60,17 +60,40 @@ class FakeAllocations {
   });
 }
 
+type ObjectQuery = { selector: { object_id: string | { $in: string[] } } };
+
 // Stateful stand-in for the segments client: returns a referencing doc for any
 // object_id in `referenced`.
 class FakeSegments {
   constructor(private referenced: Set<string>) {}
-  find = vi.fn(async (q: { selector: { object_id: string } }) => {
-    const id = q.selector.object_id;
-    return { docs: this.referenced.has(id) ? [{ object_id: id }] : [] };
+  find = vi.fn(async (q: ObjectQuery) => {
+    const wanted = q.selector.object_id;
+    const ids = typeof wanted === 'string' ? [wanted] : wanted.$in;
+    return {
+      docs: ids
+        .filter((id) => this.referenced.has(id))
+        .map((object_id) => ({ object_id }))
+    };
+  });
+}
+
+// Stand-in for the pending_reclaims client: rows are ids awaiting a retry.
+class FakePending {
+  ids = new Set<string>();
+  list = vi.fn(async () => ({
+    rows: [...this.ids].map((id) => ({ id, value: { rev: '1-p' } }))
+  }));
+  bulk = vi.fn(async (q: { docs: { _id: string; _deleted?: boolean }[] }) => {
+    for (const { _id, _deleted } of q.docs) {
+      if (_deleted) this.ids.delete(_id);
+      else this.ids.add(_id);
+    }
+    return [];
   });
 }
 
 let allocations: FakeAllocations;
+let pending: FakePending;
 let segments: FakeSegments;
 let deleteS3: Mock;
 
@@ -83,7 +106,12 @@ vi.mock('../../db/client', () => ({
     destroy: (id: string, rev: string) => allocations.destroy(id, rev)
   },
   segmentsClient: {
-    find: (q: { selector: { object_id: string } }) => segments.find(q)
+    find: (q: ObjectQuery) => segments.find(q)
+  },
+  pendingReclaimsClient: {
+    list: () => pending.list(),
+    bulk: (q: { docs: { _id: string; _deleted?: boolean }[] }) =>
+      pending.bulk(q)
   },
   ALLOCATIONS_ALLOCATED_AT_INDEX: { ddoc: 'x', name: 'y' }
 }));
@@ -115,10 +143,13 @@ beforeEach(() => {
   vi.resetModules();
   deleteS3 = vi.fn(async () => ({ deleted: [], errors: [] }));
   segments = new FakeSegments(new Set());
+  pending = new FakePending();
+  vi.stubEnv('S3_BUCKET', 'bucket');
   vi.restoreAllMocks();
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
 });
 
@@ -240,6 +271,28 @@ describe('allocation GC worker', () => {
     logSpy.mockRestore();
   });
 
+  it('keeps an object a store failed to delete and deletes it on a later pass', async () => {
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    allocations = new FakeAllocations([makeRecord()]);
+    deleteS3.mockResolvedValueOnce({
+      deleted: [],
+      errors: [{ object_id: 'bucket/obj-1', message: 'store down' }]
+    });
+    const worker = await loadWorker();
+    await worker.__sweepOnce();
+
+    // The record is gone, so pending_reclaims is all that names the object.
+    expect(allocations.docs.has('bucket/obj-1')).toBe(false);
+    expect([...pending.ids]).toEqual(['bucket/obj-1']);
+    expect(
+      logSpy.mock.calls.some((c) => String(c[0]).includes('reclaimed'))
+    ).toBe(false);
+
+    await worker.__sweepOnce();
+    expect(deleteS3).toHaveBeenCalledTimes(2);
+    expect(pending.ids.size).toBe(0);
+  });
+
   it('does not sweep when another instance holds an unexpired lease', async () => {
     const future = new Date(Date.now() + 60_000).toISOString();
     allocations = new FakeAllocations([
@@ -255,6 +308,7 @@ describe('allocation GC worker', () => {
     await worker.__sweepOnce();
 
     // Blocked: expired record is left and the object is not deleted.
+    expect(pending.list).not.toHaveBeenCalled();
     expect(deleteS3).not.toHaveBeenCalled();
     expect(allocations.docs.has('bucket/obj-1')).toBe(true);
     // The live lease is untouched.

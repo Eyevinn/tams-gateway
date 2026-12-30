@@ -1,10 +1,10 @@
 import {
   DeleteObjectsCommand,
   S3Client,
+  type DeleteObjectsCommandOutput,
   type ObjectIdentifier
 } from '@aws-sdk/client-s3';
-import { fromEnv } from '@aws-sdk/credential-providers';
-import { DEFAULT_AWS_REGION } from '../../config';
+import { stores, type Store } from './stores';
 
 // Result of a bulk delete: which object_ids were removed and which the store
 // reported as failed (so the caller can log/surface partial failures rather
@@ -29,24 +29,33 @@ const parseObjectId = (
   };
 };
 
+// How long a store may take to accept a connection, and to finish answering a
+// request, retries included. The workers that delete do one thing at a time, so
+// without a limit a store that goes silent would stop every later delete.
+const CONNECTION_TIMEOUT_MS = 5_000;
+const REQUEST_TIMEOUT_MS = 30_000;
+
 // Build one client per call. Mirrors createS3URL: same S3_ENDPOINT_URL, same
 // env credentials, same region default. forcePathStyle keeps it working against
 // S3-compatible endpoints (e.g. MinIO) where the bucket is in the path, which is
 // how object_id (`<bucket>/<key>`) is already addressed elsewhere.
-const buildClient = (): S3Client =>
+const buildClient = ({ endpoint, region, credentials }: Store): S3Client =>
   new S3Client({
-    endpoint: process.env.S3_ENDPOINT_URL,
-    region: process.env.AWS_REGION || DEFAULT_AWS_REGION,
-    credentials: fromEnv(),
-    forcePathStyle: true
+    endpoint,
+    region,
+    credentials,
+    forcePathStyle: true,
+    requestHandler: { connectionTimeout: CONNECTION_TIMEOUT_MS }
   });
 
 // Permanently delete the given media objects from the object store. Objects are
 // grouped by bucket and removed with one DeleteObjects (bulk) request per
 // bucket. Malformed object_ids (no `<bucket>/<key>` shape) are reported as
 // errors rather than thrown, so a single bad value never aborts the rest.
-const deleteS3Objects = async (
-  objectIds: string[]
+const deleteFromStore = async (
+  store: Store,
+  objectIds: string[],
+  requestTimeout: number
 ): Promise<DeleteS3ObjectsResult> => {
   const result: DeleteS3ObjectsResult = { deleted: [], errors: [] };
   if (objectIds.length === 0) {
@@ -74,19 +83,31 @@ const deleteS3Objects = async (
     return result;
   }
 
-  const client = buildClient();
+  const client = buildClient(store);
   try {
     for (const [bucket, keyToObjectId] of byBucket) {
       const objects: ObjectIdentifier[] = [...keyToObjectId.keys()].map(
         (Key) => ({ Key })
       );
 
-      const response = await client.send(
-        new DeleteObjectsCommand({
-          Bucket: bucket,
-          Delete: { Objects: objects, Quiet: false }
-        })
-      );
+      let response: DeleteObjectsCommandOutput;
+      try {
+        response = await client.send(
+          new DeleteObjectsCommand({
+            Bucket: bucket,
+            Delete: { Objects: objects, Quiet: false }
+          }),
+          // Not the client's own request timeout: that ends when the answer's
+          // headers arrive, and the store can stall after them.
+          { abortSignal: AbortSignal.timeout(requestTimeout) }
+        );
+      } catch (err) {
+        const message = `store ${store.id}: ${err instanceof Error ? err.message : String(err)}`;
+        for (const object_id of keyToObjectId.values()) {
+          result.errors.push({ object_id, message });
+        }
+        continue;
+      }
 
       for (const deleted of response.Deleted ?? []) {
         if (deleted.Key) {
@@ -109,6 +130,25 @@ const deleteS3Objects = async (
   }
 
   return result;
+};
+
+// Delete from every store: an object may be in any of them, and a store answers
+// success for a key it does not hold. A request that fails outright is reported
+// as an error for each of its objects, and stops no other bucket or store. An
+// object counts as deleted only when all removed it.
+const deleteS3Objects = async (
+  objectIds: string[],
+  requestTimeout = REQUEST_TIMEOUT_MS
+): Promise<DeleteS3ObjectsResult> => {
+  const results = await Promise.all(
+    stores().map((store) => deleteFromStore(store, objectIds, requestTimeout))
+  );
+  const errors = results.flatMap((r) => r.errors);
+  const failed = new Set(errors.map((e) => e.object_id));
+  return {
+    deleted: results[0].deleted.filter((id) => !failed.has(id)),
+    errors
+  };
 };
 
 export default deleteS3Objects;

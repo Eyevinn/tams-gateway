@@ -1,4 +1,12 @@
-import { describe, it, expect, beforeEach, vi, type Mock } from 'vitest';
+import {
+  describe,
+  it,
+  expect,
+  beforeEach,
+  afterEach,
+  vi,
+  type Mock
+} from 'vitest';
 
 const send = vi.fn();
 const destroy = vi.fn();
@@ -6,7 +14,10 @@ const destroy = vi.fn();
 vi.mock('@aws-sdk/client-s3', () => ({
   // S3Client is constructed with `new`, so the mock must be constructible.
   S3Client: class {
-    send = send;
+    constructor(readonly config: { endpoint?: string }) {}
+    send(command: unknown) {
+      return send(command, this.config);
+    }
     destroy = destroy;
   },
   // Capture the command input so assertions can read Bucket/Delete.
@@ -78,6 +89,17 @@ describe('deleteS3Objects', () => {
     expect(result.deleted.sort()).toEqual(['bucket-x/a', 'bucket-y/b']);
   });
 
+  it('still deletes from the other buckets when one request fails', async () => {
+    sendMock
+      .mockRejectedValueOnce(new Error('NoSuchBucket'))
+      .mockResolvedValueOnce({ Deleted: [{ Key: 'b' }], Errors: [] });
+
+    const result = await deleteS3Objects(['gone/a', 'bucket-y/b']);
+
+    expect(result.deleted).toEqual(['bucket-y/b']);
+    expect(result.errors.map((e) => e.object_id)).toEqual(['gone/a']);
+  });
+
   it('reports per-object errors returned by the store', async () => {
     sendMock.mockResolvedValue({
       Deleted: [{ Key: 'ok' }],
@@ -105,5 +127,47 @@ describe('deleteS3Objects', () => {
       'no-slash',
       'trailing/'
     ]);
+  });
+});
+
+describe('deleteS3Objects with a second store', () => {
+  const saved = { ...process.env };
+
+  beforeEach(() => {
+    process.env.S3_SECONDARY_ENDPOINT_URL = 'https://second.example.com';
+    process.env.S3_SECONDARY_ACCESS_KEY_ID = 'AKIASECOND';
+    process.env.S3_SECONDARY_SECRET_ACCESS_KEY = 'secondsecretvalue';
+  });
+
+  afterEach(() => {
+    process.env = { ...saved };
+  });
+
+  it('deletes from both stores', async () => {
+    sendMock.mockResolvedValue({ Deleted: [{ Key: 'a' }], Errors: [] });
+
+    const result = await deleteS3Objects(['b/a']);
+
+    expect(sendMock.mock.calls.map(([, config]) => config.endpoint)).toEqual([
+      process.env.S3_ENDPOINT_URL,
+      'https://second.example.com'
+    ]);
+    expect(result).toEqual({ deleted: ['b/a'], errors: [] });
+  });
+
+  it('still deletes from the default store when the second is unreachable', async () => {
+    sendMock.mockImplementation(async (_command, config) => {
+      if (config.endpoint === 'https://second.example.com')
+        throw new Error('ECONNREFUSED');
+      return { Deleted: [{ Key: 'a' }], Errors: [] };
+    });
+
+    const result = await deleteS3Objects(['b/a']);
+
+    expect(sendMock).toHaveBeenCalledTimes(2);
+    expect(result.deleted).toEqual([]);
+    expect(result.errors).toHaveLength(1);
+    expect(result.errors[0].object_id).toBe('b/a');
+    expect(result.errors[0].message).toContain('ECONNREFUSED');
   });
 });

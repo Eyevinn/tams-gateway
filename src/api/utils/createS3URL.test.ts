@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import createS3URL from './createS3URL';
+import { stores } from './stores';
 
 // getSignedUrl runs entirely offline (no network), so we can assert the shape of
 // the presigned URL for both the explicit-endpoint (MinIO) and AWS-resolved cases.
@@ -23,6 +24,23 @@ describe('createS3URL', () => {
     expect(url).toContain('https://minio.example.com/tams/object-1');
     expect(url).toContain('X-Amz-Signature');
     expect(url).not.toContain('undefined');
+  });
+
+  it("presigns for the second store with that store's endpoint, region and key", async () => {
+    process.env.S3_ENDPOINT_URL = 'https://minio.example.com';
+    process.env.S3_SECONDARY_ENDPOINT_URL = 'https://second.example.com';
+    process.env.S3_SECONDARY_ACCESS_KEY_ID = 'AKIASECOND';
+    process.env.S3_SECONDARY_SECRET_ACCESS_KEY = 'secondsecretvalue';
+    const [, second] = stores();
+    const url = new URL(
+      await createS3URL('PUT', 'tams/object-1', undefined, second)
+    );
+    expect(url.origin + url.pathname).toBe(
+      'https://second.example.com/tams/object-1'
+    );
+    expect(url.searchParams.get('X-Amz-Credential')).toMatch(
+      /^AKIASECOND\/\d+\/auto\/s3\//
+    );
   });
 
   it('presigns an AWS region-resolved URL when no endpoint is set', async () => {

@@ -4,6 +4,8 @@ import ErrorResponse from '../../utils/error-response';
 import { Storage } from '../../../db/schemas/storage/Storage';
 import { v4 as uuidv4 } from 'uuid';
 import createS3URL from '../../utils/createS3URL';
+import { stores } from '../../utils/stores';
+import httpError from '../../utils/http-error';
 import { DEFAULT_S3_PUT_URL_TTL } from '../../../config';
 import { allocationsClient } from '../../../db/client';
 import { buildAllocation } from '../../../db/schemas/allocations/Allocation';
@@ -24,7 +26,10 @@ const PostStorageBody = Type.Object({
   // The spec sets no minimum; allow 0 (request no objects) to stay compatible.
   // `maximum` is a server-side DoS guard (see MAX_LIMIT), not a spec value.
   limit: Type.Optional(Type.Integer({ minimum: 0, maximum: MAX_LIMIT })),
-  content_type: Type.Optional(Type.String())
+  content_type: Type.Optional(Type.String()),
+  // The storage backend to allocate in (/service/storage-backends); the default
+  // store when absent.
+  storage_id: Type.Optional(Type.String())
 });
 
 const PostStorageReply = Storage;
@@ -78,6 +83,12 @@ const postStorage: FastifyPluginCallback = (fastify, _, next) => {
   }>('/flows/:id/storage', opts, async (request, reply) => {
     const { id } = request.params;
     const bucket = process.env.S3_BUCKET as string;
+    const { storage_id } = request.body;
+    const store =
+      storage_id === undefined
+        ? stores()[0]
+        : stores().find((s) => s.id === storage_id);
+    if (!store) throw httpError(400, `Unknown storage_id "${storage_id}"`);
     const limit = request.body.limit ?? DEFAULT_LIMIT;
     const contentType = request.body.content_type ?? DEFAULT_CONTENT_TYPE;
 
@@ -89,9 +100,12 @@ const postStorage: FastifyPluginCallback = (fastify, _, next) => {
       media_objects.push({
         object_id,
         put_url: {
-          url: await createS3URL('PUT', object_id, {
-            expiresIn: s3PutUrlTtl()
-          }),
+          url: await createS3URL(
+            'PUT',
+            object_id,
+            { expiresIn: s3PutUrlTtl() },
+            store
+          ),
           'content-type': contentType
         }
       });

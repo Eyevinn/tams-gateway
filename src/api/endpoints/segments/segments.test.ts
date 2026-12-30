@@ -34,6 +34,7 @@ import {
 import { invalidateWebhookCache } from '../../utils/notifyWebhooks';
 import createS3URL from '../../utils/createS3URL';
 import postSegments from './postSegments';
+import { DEFAULT_STORE_ID, SECONDARY_STORE_ID } from '../../utils/stores';
 import listSegments from './listSegments';
 
 const mockClient = segmentsClient as unknown as {
@@ -821,6 +822,27 @@ describe('listSegments', () => {
 
     const body = res.json();
     expect(body[0].get_urls[0].url).toBe('https://s3.example/signed');
+    await app.close();
+  });
+
+  it('lists a URL per store, the default store first', async () => {
+    vi.stubEnv('S3_SECONDARY_ENDPOINT_URL', 'https://second.example.com');
+    mockWindowFind({
+      lookupTsStart: '00000000000000000000',
+      docs: [{ object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' }]
+    });
+
+    const app = buildApp(listSegments);
+    const res = await app.inject({
+      method: 'GET',
+      url: '/flows/flow-1/segments?timerange=[0:0_10:0)'
+    });
+    vi.unstubAllEnvs();
+
+    const [segment] = res.json();
+    expect(
+      segment.get_urls.map((u: { storage_id: string }) => u.storage_id)
+    ).toEqual([DEFAULT_STORE_ID, SECONDARY_STORE_ID]);
     await app.close();
   });
 

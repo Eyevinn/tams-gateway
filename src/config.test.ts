@@ -44,6 +44,13 @@ describe('loadConfig', () => {
     expect(() => loadConfig()).toThrow(/S3_BUCKET/);
   });
 
+  it('requires the rest of the second store once part of it is set', () => {
+    process.env.S3_SECONDARY_ENDPOINT_URL = 'https://second.example.com';
+    expect(() => loadConfig()).toThrow(
+      /S3_SECONDARY_ACCESS_KEY_ID, S3_SECONDARY_SECRET_ACCESS_KEY/
+    );
+  });
+
   it('does not require S3_ENDPOINT_URL (AWS resolves the endpoint from region)', () => {
     delete process.env.S3_ENDPOINT_URL;
     expect(() => loadConfig()).not.toThrow();
