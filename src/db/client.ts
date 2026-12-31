@@ -11,7 +11,7 @@ import {
   buildCutoverMarker,
   CUTOVER_MARKER_ID
 } from './schemas/allocations/Allocation';
-import { SEGMENTS_TS_END_INDEX } from './indexes';
+import { SEGMENTS_OBJECT_INDEX, SEGMENTS_TS_END_INDEX } from './indexes';
 import { redactUrl } from '../utils/redactUrl';
 
 const url = new URL(process.env.DB_URL || 'http://localhost:8000');
@@ -48,16 +48,6 @@ export const SEGMENTS_INDEX = {
 export const FLOWS_SOURCE_INDEX = {
   ddoc: 'flows-source-index',
   name: 'source-id'
-};
-
-// Mango index backing object-reclaim lookups: when a Flow or its segments are
-// deleted, reclaimObjects checks each candidate object_id for surviving
-// references (selector { object_id }). Without this index that check is a full
-// scan of the whole segments database per object, making deletion of a Flow
-// with many segments O(objects x segments) and unusably slow.
-export const SEGMENTS_OBJECT_INDEX = {
-  ddoc: 'segments-object-index',
-  name: 'object-id'
 };
 
 // Mango index backing the allocation GC worker's sweep: it selects expired

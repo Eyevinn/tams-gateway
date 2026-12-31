@@ -14,7 +14,7 @@ vi.mock('../../../db/client', () => ({
   segmentsClient: { find: vi.fn(), fetchRevs: vi.fn(), bulk: vi.fn() },
   // The allocation guard (issue #126) treats every posted object as allocated to
   // flow f1 (the only flow these tests post to), so registration takes the happy
-  // path without a segments $in query that would skew the find-count assertions.
+  // path without a segments lookup.
   allocationsClient: {
     get: vi.fn(),
     fetch: vi.fn(async ({ keys }: { keys: string[] }) => ({
