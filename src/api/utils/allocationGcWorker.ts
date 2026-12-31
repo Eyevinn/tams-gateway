@@ -12,11 +12,11 @@
 // the grace period and reclaims the object (and its record) when no segment
 // references it.
 //
-// Grace: an object is eligible only once it is older than the advertised
-// min_object_timeout plus one sweep interval, so a registration that lands just
-// before the deadline is never raced. The grace is derived from the same
-// constants GET /service advertises (minObjectTimeout.ts), so the contract and
-// the enforcement cannot drift.
+// Grace: an object is eligible only once it is older than graceMs()
+// (minObjectTimeout.ts), which counts from the end of its presigned PUT URL, not
+// the start, so an upload that uses a still-valid URL can always register before
+// the record is reclaimed (issue #175). The same helper feeds the postSegments
+// cutover window, so the contract and the enforcement cannot drift.
 //
 // Concurrency: several gateway instances can run this worker. A single lease
 // document in the allocations database (GC_LEASE_ID) gates each sweep via the
@@ -36,10 +36,7 @@ import {
   DBAllocationDoc,
   DBGcLeaseDoc
 } from '../../db/schemas/allocations/Allocation';
-import {
-  MIN_OBJECT_TIMEOUT_SEC,
-  GC_SWEEP_INTERVAL_SEC
-} from './minObjectTimeout';
+import { graceMs } from './minObjectTimeout';
 import deleteS3Objects from './deleteS3Objects';
 import getOrUndefined from '../../db/getOrUndefined';
 import withCouchRetry from '../../db/withCouchRetry';
@@ -54,11 +51,6 @@ const GC_POLL_INTERVAL_MS = Number(process.env.ALLOCATION_GC_POLL_MS) || 300000;
 // sweep while a crashed instance's lease is reclaimed after at most one interval.
 const LEASE_DURATION_MS =
   Number(process.env.ALLOCATION_GC_LEASE_MS) || GC_POLL_INTERVAL_MS;
-
-// Grace before an allocation record is eligible for GC: the advertised
-// min_object_timeout plus one sweep interval, so a registration that lands just
-// before the deadline is never garbage collected out from under itself.
-const GRACE_MS = (MIN_OBJECT_TIMEOUT_SEC + GC_SWEEP_INTERVAL_SEC) * 1000;
 
 // How many expired records to fetch per sweep query. A sweep drains successive
 // batches until no further progress is made.
@@ -205,7 +197,9 @@ const reclaimExpired = async (rec: DBAllocationDoc): Promise<boolean> => {
 // isReclaimable (a reserved or malformed doc): neither counts as progress, so a
 // batch made only of skipped docs terminates the drain.
 const sweepExpired = async (now: number): Promise<void> => {
-  const threshold = now - GRACE_MS;
+  // graceMs() is computed per sweep (not frozen at module load) so a per-request
+  // S3_PUT_URL_TTL change is covered without a restart. See minObjectTimeout.ts.
+  const threshold = now - graceMs();
   for (;;) {
     if (stopped) return;
     const expired = await findExpired(threshold);
