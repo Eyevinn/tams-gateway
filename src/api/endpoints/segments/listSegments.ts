@@ -10,10 +10,12 @@ import {
   overlapBounds,
   formatTimeRange,
   parseTimestamp,
-  toKey
+  toKey,
+  writtenEndKey
 } from '../../utils/timerange';
 import {
   findWindowStart,
+  isEmptyRange,
   withLowerTsStart,
   WindowStart
 } from '../../utils/segmentWindow';
@@ -50,6 +52,8 @@ const opts = {
         timerange: { type: 'string' },
         limit: { type: 'integer', minimum: 0 },
         reverse_order: { type: 'boolean', default: false },
+        // Only return presigned (true) or non-presigned (false) get_urls.
+        presigned: { type: 'boolean' },
         // Opaque paging cursor (trait_resource_paged_key): the ts_start key of
         // the first segment of the requested page, as returned in a prior
         // response's X-Paging-NextKey / Link header. Every cursor the gateway
@@ -80,6 +84,7 @@ const ListSegmentsQueries = Type.Object({
   // BBC TAMS standard param: return segments newest-first. Also lets a client
   // discover the flow's latest segment cheaply with reverse_order=true&limit=1.
   reverse_order: Type.Optional(Type.Boolean()),
+  presigned: Type.Optional(Type.Boolean()),
   page: Type.Optional(Type.String()),
   wait_ms: Type.Optional(Type.Integer()),
   newer_than: Type.Optional(Type.String())
@@ -97,6 +102,9 @@ const nextPageUrl = (
   if (query.timerange) params.set('timerange', query.timerange);
   if (query.limit !== undefined) params.set('limit', String(query.limit));
   if (query.reverse_order) params.set('reverse_order', 'true');
+  if (query.presigned !== undefined) {
+    params.set('presigned', String(query.presigned));
+  }
   params.set('page', nextKey);
   return `/flows/${id}/segments?${params.toString()}`;
 };
@@ -141,8 +149,15 @@ const listSegments: FastifyPluginCallback = (fastify, _, next) => {
     Querystring: Static<typeof ListSegmentsQueries>;
   }>('/flows/:id/segments', opts, async (request, reply) => {
     const { id } = request.params;
-    const { timerange, limit, reverse_order, page, wait_ms, newer_than } =
-      request.query;
+    const {
+      timerange,
+      limit,
+      reverse_order,
+      presigned,
+      page,
+      wait_ms,
+      newer_than
+    } = request.query;
 
     const timer = new StepTimer();
 
@@ -177,11 +192,14 @@ const listSegments: FastifyPluginCallback = (fastify, _, next) => {
               segmentsClient.find({
                 selector: { flow_id: id },
                 sort: [{ flow_id: 'desc' }, { ts_start: 'desc' }],
-                fields: ['ts_end'],
+                fields: ['timerange'],
                 limit: 1
               })
             );
-            newestKey = newest.docs.length > 0 ? newest.docs[0].ts_end : null;
+            newestKey =
+              newest.docs.length > 0
+                ? writtenEndKey(newest.docs[0].timerange)
+                : null;
           }
           const hasNewer = newestKey !== null && newestKey > newerThanKey;
           if (hasNewer) {
@@ -252,7 +270,11 @@ const listSegments: FastifyPluginCallback = (fastify, _, next) => {
 
     const max = limit ?? DEFAULT_LIMIT;
     // Fetch one extra row to detect a following page without a second query.
-    // A window that no segment ends after cannot hold any, so skip the query.
+    // Neither an empty window nor a ts_start range that matches nothing (a
+    // cursor outside the window's segments) is queried. See isEmptyRange.
+    const empty =
+      windowStart.empty ||
+      isEmptyRange(selector.ts_start as Record<string, string> | undefined);
     // The live edge (newest segments, no window, no page) can come from memory,
     // but only while the changes feed is healthy: if it is not connected or has
     // fallen behind, bypass the live edge and read CouchDB so answers stay
@@ -266,7 +288,7 @@ const listSegments: FastifyPluginCallback = (fastify, _, next) => {
       max + 1 <= CAP;
     const fromMemory = liveEdge ? serveLiveEdge(id, max + 1) : undefined;
     let result: { docs: Array<Static<typeof DBSegment>> };
-    if (windowStart.empty) {
+    if (empty) {
       result = { docs: [] };
     } else if (fromMemory) {
       timer.add('memory', 0);
@@ -311,7 +333,17 @@ const listSegments: FastifyPluginCallback = (fastify, _, next) => {
           // when it was set, so a segment stored without it stays omitted (the
           // spec assumes 0:0 when absent).
           ...(doc.ts_offset !== undefined ? { ts_offset: doc.ts_offset } : {}),
-          get_urls: [{ url: await createS3URL('GET', doc.object_id) }]
+          // Every URL served is presigned, so presigned=false matches none and
+          // skips the signing.
+          get_urls:
+            presigned === false
+              ? []
+              : [
+                  {
+                    url: await createS3URL('GET', doc.object_id),
+                    presigned: true
+                  }
+                ]
         }))
       )
     );

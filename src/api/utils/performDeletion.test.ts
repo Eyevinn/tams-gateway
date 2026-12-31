@@ -179,6 +179,21 @@ describe('performDeletion (per-batch delete + reclaim)', () => {
     );
   });
 
+  it('compares the exclusive ts_end key with the end of an inclusive-end range', async () => {
+    scriptPages([]);
+
+    await performDeletion({
+      ...flowDoc(),
+      delete_flow: false,
+      timerange_to_delete: '[0:0_4:0]'
+    });
+
+    const [query] = segments.find.mock.calls[0];
+    expect(query.selector.ts_end).toEqual({
+      $lte: (4n * 1_000_000_000n + 1n).toString().padStart(20, '0')
+    });
+  });
+
   it('segment-only delete with no matches emits no event', async () => {
     scriptPages([[]]);
     const doc: DeletionRequestDoc = {
