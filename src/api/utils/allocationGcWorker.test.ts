@@ -99,8 +99,10 @@ vi.mock('./deleteS3Objects', () => ({
 type Worker = typeof import('./allocationGcWorker');
 const loadWorker = async (): Promise<Worker> => import('./allocationGcWorker');
 
-// Grace is MIN_OBJECT_TIMEOUT_SEC (300) + GC_SWEEP_INTERVAL_SEC (300) = 600s.
-const GRACE_MS = 600_000;
+// Default grace counts from the end of the PUT URL (issue #175):
+// max(S3_PUT_URL_TTL default 900, GC_SWEEP_INTERVAL_SEC 300) + MIN_OBJECT_TIMEOUT_SEC
+// 300 = 1200s. S3_PUT_URL_TTL is unset in these tests (see the env reset below).
+const GRACE_MS = 1_200_000;
 
 const makeRecord = (over: Partial<DBAllocationDoc> = {}): DBAllocationDoc => ({
   _id: 'bucket/obj-1',
@@ -113,12 +115,16 @@ const makeRecord = (over: Partial<DBAllocationDoc> = {}): DBAllocationDoc => ({
 
 beforeEach(() => {
   vi.resetModules();
+  // Grace is computed per sweep from S3_PUT_URL_TTL; keep it unset so the default
+  // 1200s grace applies unless a test sets it explicitly.
+  delete process.env.S3_PUT_URL_TTL;
   deleteS3 = vi.fn(async () => ({ deleted: [], errors: [] }));
   segments = new FakeSegments(new Set());
   vi.restoreAllMocks();
 });
 
 afterEach(() => {
+  delete process.env.S3_PUT_URL_TTL;
   vi.restoreAllMocks();
 });
 
@@ -293,5 +299,56 @@ describe('allocation GC worker', () => {
     // Only one instance reclaimed the object (one lease holder, one S3 delete).
     expect(deleteS3).toHaveBeenCalledTimes(1);
     expect(allocations.docs.has('bucket/obj-1')).toBe(false);
+  });
+
+  // Grace is counted from the end of the PUT URL, not its start, so an object is
+  // never reclaimed while its presigned PUT URL could still be used (issue #175).
+  describe('grace tracks the PUT URL TTL (#175)', () => {
+    const ageMs = (ms: number): DBAllocationDoc =>
+      makeRecord({ allocated_at: Date.now() - ms });
+
+    const sweep = async (rec: DBAllocationDoc): Promise<void> => {
+      allocations = new FakeAllocations([rec]);
+      const worker = await loadWorker();
+      await worker.__sweepOnce();
+    };
+
+    // AC1: default (S3_PUT_URL_TTL unset) grace is 1200s.
+    it('default: survives at 700s, reclaimed past 1200s', async () => {
+      await sweep(ageMs(700_000));
+      expect(deleteS3).not.toHaveBeenCalled();
+      expect(allocations.docs.has('bucket/obj-1')).toBe(true);
+
+      await sweep(ageMs(1_200_000 + 60_000));
+      expect(deleteS3).toHaveBeenCalledWith(['bucket/obj-1']);
+      expect(allocations.docs.has('bucket/obj-1')).toBe(false);
+    });
+
+    // AC2: S3_PUT_URL_TTL=3600 pushes the grace to max(3600, 300) + 300 = 3900s.
+    it('TTL 3600: survives at 1300s, reclaimed past 3900s', async () => {
+      process.env.S3_PUT_URL_TTL = '3600';
+
+      await sweep(ageMs(1_300_000));
+      expect(deleteS3).not.toHaveBeenCalled();
+      expect(allocations.docs.has('bucket/obj-1')).toBe(true);
+
+      await sweep(ageMs(3_900_000 + 60_000));
+      expect(deleteS3).toHaveBeenCalledWith(['bucket/obj-1']);
+      expect(allocations.docs.has('bucket/obj-1')).toBe(false);
+    });
+
+    // AC3: a TTL at or below min_object_timeout floors the grace at 600s, so a
+    // short TTL never shrinks eligibility below max(300, 300) + 300 = 600s.
+    it('TTL 60: eligibility unchanged at 600s', async () => {
+      process.env.S3_PUT_URL_TTL = '60';
+
+      await sweep(ageMs(500_000));
+      expect(deleteS3).not.toHaveBeenCalled();
+      expect(allocations.docs.has('bucket/obj-1')).toBe(true);
+
+      await sweep(ageMs(700_000));
+      expect(deleteS3).toHaveBeenCalledWith(['bucket/obj-1']);
+      expect(allocations.docs.has('bucket/obj-1')).toBe(false);
+    });
   });
 });

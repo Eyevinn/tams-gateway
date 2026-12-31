@@ -561,8 +561,9 @@ describe('postSegments', () => {
 });
 
 describe('postSegments allocation guard (#126)', () => {
-  // Default cutover window with S3_PUT_URL_TTL unset: max(300 + 300, 900) = 900s.
-  const WINDOW_MS = 900_000;
+  // The cutover window equals the GC grace, counted from the end of the PUT URL
+  // (issue #175). With S3_PUT_URL_TTL unset: max(900, 300) + 300 = 1200s.
+  const WINDOW_MS = 1_200_000;
   const SEGMENT = { object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' };
 
   beforeEach(() => {
@@ -814,6 +815,46 @@ describe('postSegments allocation guard (#126)', () => {
     });
 
     expect(res.statusCode).toBe(400);
+    await app.close();
+  });
+
+  // The cutover window follows S3_PUT_URL_TTL through the same resolver the PUT
+  // URL is signed with, so a writer holding a longer URL still registers (#175).
+  // With TTL 3600 the window is max(3600, 300) + 300 = 3900s.
+  it('stretches the cutover window to the configured S3_PUT_URL_TTL', async () => {
+    process.env.S3_PUT_URL_TTL = '3600';
+    allocClient.fetch.mockImplementation(async ({ keys }) =>
+      allocFetchResponse(keys)
+    );
+    mockClient.find.mockResolvedValue({ docs: [] });
+
+    const app = buildApp(postSegments);
+
+    // Inside the stretched 3900s window but past the default 1200s one: accepted.
+    allocClient.get.mockResolvedValue({
+      _id: 'cutover',
+      created_at: Date.now() - 1_300_000
+    });
+    const inside = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/segments',
+      payload: SEGMENT
+    });
+    expect(inside.statusCode).toBe(201);
+
+    // Past the stretched 3900s window: rejected.
+    allocClient.get.mockResolvedValue({
+      _id: 'cutover',
+      created_at: Date.now() - 3_900_000 - 1000
+    });
+    const outside = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/segments',
+      payload: SEGMENT
+    });
+    expect(outside.statusCode).toBe(400);
+
+    delete process.env.S3_PUT_URL_TTL;
     await app.close();
   });
 });

@@ -5,7 +5,6 @@ import { DBSegment } from '../../../db/schemas/segments/Segments';
 import { segmentsClient, allocationsClient } from '../../../db/client';
 import { CUTOVER_MARKER_ID } from '../../../db/schemas/allocations/Allocation';
 import getOrUndefined from '../../../db/getOrUndefined';
-import { DEFAULT_S3_PUT_URL_TTL } from '../../../config';
 import { parseTimeRange, segmentKeys, toKey } from '../../utils/timerange';
 import withCouchRetry from '../../../db/withCouchRetry';
 import notifyWebhooks from '../../utils/notifyWebhooks';
@@ -13,40 +12,19 @@ import { recordSegments } from '../../utils/liveEdge';
 import { notifySegments } from '../../utils/segmentNotifier';
 import { StepTimer } from '../../utils/stepTimer';
 import { drainPending, trackPending } from '../../utils/pendingWork';
-import {
-  MIN_OBJECT_TIMEOUT_SEC,
-  GC_SWEEP_INTERVAL_SEC
-} from '../../utils/minObjectTimeout';
+import { graceMs } from '../../utils/minObjectTimeout';
 import Logger from '../../../utils/Logger';
 
 // Longest shutdown waits for in-flight webhook deliveries.
 const SHUTDOWN_WEBHOOK_WAIT_MS = 5000;
 
-// Cutover window inputs (issue #126, triage point 1). min_object_timeout is the
-// value advertised at GET /service, and the GC sweep interval is the period of
-// the stale-record GC added by issue #127; both come from the shared
-// minObjectTimeout constants so the window matches the GC worker's grace. An
-// object with no allocation record and no existing registration is accepted only
-// while now is within the window below of the cutover marker, so objects
-// allocated just before the upgrade still register.
-
-// Length of the post-upgrade cutover window, in ms. The max of the object
-// timeout plus a GC sweep (an object could legitimately be registered that
-// late) and the configured presigned PUT TTL (a writer may hold a PUT URL that
-// long before uploading). Reads S3_PUT_URL_TTL directly, the same way
-// postStorage resolves it.
-const cutoverWindowMs = (): number => {
-  const configured = Number(process.env.S3_PUT_URL_TTL);
-  const s3PutUrlTtl =
-    Number.isFinite(configured) && configured >= 0
-      ? configured
-      : DEFAULT_S3_PUT_URL_TTL;
-  const seconds = Math.max(
-    MIN_OBJECT_TIMEOUT_SEC + GC_SWEEP_INTERVAL_SEC,
-    s3PutUrlTtl
-  );
-  return seconds * 1000;
-};
+// Cutover window inputs (issue #126, triage point 1). An object with no
+// allocation record and no existing registration is accepted only while now is
+// within graceMs() of the cutover marker, so objects allocated just before the
+// upgrade still register. The window is exactly the GC worker's grace
+// (minObjectTimeout.ts), reusing the same S3_PUT_URL_TTL resolver as the signing
+// path, so the two can never drift and an object is never rejected here while the
+// GC worker would still keep it (issue #175).
 
 // Outcome of the allocation guard for one request. `rejected` maps an object_id
 // to the reason it may not be registered for this flow; every prepared segment
@@ -230,7 +208,7 @@ const runAllocationGuard = async (
   // fallback. A missing marker fails closed (reject).
   const createdAt = await cutoverCreatedAt();
   const withinCutover =
-    createdAt !== undefined && Date.now() < createdAt + cutoverWindowMs();
+    createdAt !== undefined && Date.now() < createdAt + graceMs();
   for (const objectId of unknown) {
     if (withinCutover) {
       Logger.yellow(
