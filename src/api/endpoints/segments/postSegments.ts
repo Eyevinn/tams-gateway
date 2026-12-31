@@ -151,15 +151,16 @@ const cutoverCreatedAt = async (): Promise<number | undefined> => {
 const OBJECT_LOOKUP_CONCURRENCY = 10;
 
 // Whether any segment, in any flow, references the object. SEGMENTS_OBJECT_INDEX
-// is read as a view with one key, so the cost depends neither on the size of the
+// is read as a view for one key, so the cost depends neither on the size of the
 // database nor on how many segments reference the object.
 const isRegistered = async (objectId: string): Promise<boolean> => {
   const res = await withCouchRetry(() =>
     segmentsClient.view<null>(
       SEGMENTS_OBJECT_INDEX.ddoc,
       SEGMENTS_OBJECT_INDEX.name,
-      // Index keys are arrays; a bare string would match nothing.
-      { key: [objectId], reduce: false, limit: 1 }
+      // `keys` sends the id in a POST body: `key` would put it in the URL, which
+      // a long id overflows. Index keys are arrays; a bare string matches nothing.
+      { keys: [[objectId]], reduce: false, limit: 1 }
     )
   );
   // nano resolves with '' when a 200 response is cut off. That must not read as

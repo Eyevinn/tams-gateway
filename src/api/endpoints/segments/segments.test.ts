@@ -99,11 +99,13 @@ const mockRegistered = (stored: string[]) => {
     async (
       _ddoc: string,
       _name: string,
-      q: { key: unknown; limit: number; reduce: boolean }
+      q: { keys: unknown[]; limit: number; reduce: boolean }
     ) => {
       const rows = stored
         .map((id, n) => ({ id: `segment-${n}`, key: [id], value: null }))
-        .filter(({ key }) => JSON.stringify(key) === JSON.stringify(q.key));
+        .filter(({ key }) =>
+          q.keys.some((k) => JSON.stringify(k) === JSON.stringify(key))
+        );
       return q.reduce === false
         ? { total_rows: stored.length, offset: 0, rows: rows.slice(0, q.limit) }
         : { rows: [{ key: null, value: rows.length }] };
@@ -633,7 +635,7 @@ describe('postSegments allocation guard (#126)', () => {
     expect(mockClient.view).toHaveBeenCalledWith(
       'segments-object-index',
       'object-id',
-      { key: ['bucket/obj-1'], reduce: false, limit: 1 }
+      { keys: [['bucket/obj-1']], reduce: false, limit: 1 }
     );
     await app.close();
   });
