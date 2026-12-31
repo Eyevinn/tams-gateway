@@ -850,6 +850,43 @@ describe('listSegments', () => {
     await app.close();
   });
 
+  it.each(['', '?presigned=true'])(
+    'marks the get_urls as presigned for %s',
+    async (query) => {
+      mockWindowFind({
+        docs: [{ object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' }]
+      });
+
+      const app = buildApp(listSegments);
+      const res = await app.inject({
+        method: 'GET',
+        url: `/flows/flow-1/segments${query}`
+      });
+
+      expect(res.json()[0].get_urls).toEqual([
+        { url: 'https://s3.example/signed', presigned: true }
+      ]);
+      await app.close();
+    }
+  );
+
+  it('returns no get_urls, unsigned, for presigned=false', async () => {
+    // Every URL the gateway serves is presigned, so none match.
+    mockWindowFind({
+      docs: [{ object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' }]
+    });
+
+    const app = buildApp(listSegments);
+    const res = await app.inject({
+      method: 'GET',
+      url: '/flows/flow-1/segments?presigned=false'
+    });
+
+    expect(res.json()[0].get_urls).toEqual([]);
+    expect(createS3URL).not.toHaveBeenCalled();
+    await app.close();
+  });
+
   it('uses $lte on ts_start for an inclusive-end query', async () => {
     mockWindowFind();
 
@@ -1090,6 +1127,21 @@ describe('listSegments paging', () => {
 
     expect(res.statusCode).toBe(400);
     expect(mockClient.find).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it('keeps presigned in the Link header', async () => {
+    mockClient.find.mockResolvedValue({
+      docs: [docAt(0), docAt(2), docAt(4)]
+    });
+
+    const app = buildApp(listSegments);
+    const res = await app.inject({
+      method: 'GET',
+      url: '/flows/flow-1/segments?limit=2&presigned=false'
+    });
+
+    expect(res.headers['link']).toContain('presigned=false');
     await app.close();
   });
 
