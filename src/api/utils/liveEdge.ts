@@ -29,6 +29,7 @@
 //   CAP - 1 segments (one extra row tells whether another page follows).
 import { Static } from '@sinclair/typebox';
 import { DBSegment } from '../../db/schemas/segments/Segments';
+import { writtenEndKey } from './timerange';
 
 type Doc = Static<typeof DBSegment>;
 
@@ -129,12 +130,12 @@ export class LiveEdge {
     return entry.docs.slice(0, rows);
   }
 
-  // The newest ts_end of the flow, if the entry has one.
+  // The newest segment's end as written, if the entry has one.
   newestEnd(flowId: string): string | null | undefined {
     if (!liveEdgeEnabled()) return undefined;
     const entry = this.entries.get(flowId);
     if (!entry) return undefined;
-    return entry.docs.length ? entry.docs[0].ts_end : null;
+    return entry.docs.length ? writtenEndKey(entry.docs[0].timerange) : null;
   }
 
   invalidateLiveEdge(flowId: string): void {

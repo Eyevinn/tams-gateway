@@ -10,7 +10,8 @@ import {
   overlapBounds,
   formatTimeRange,
   parseTimestamp,
-  toKey
+  toKey,
+  writtenEndKey
 } from '../../utils/timerange';
 import {
   findWindowStart,
@@ -191,11 +192,14 @@ const listSegments: FastifyPluginCallback = (fastify, _, next) => {
               segmentsClient.find({
                 selector: { flow_id: id },
                 sort: [{ flow_id: 'desc' }, { ts_start: 'desc' }],
-                fields: ['ts_end'],
+                fields: ['timerange'],
                 limit: 1
               })
             );
-            newestKey = newest.docs.length > 0 ? newest.docs[0].ts_end : null;
+            newestKey =
+              newest.docs.length > 0
+                ? writtenEndKey(newest.docs[0].timerange)
+                : null;
           }
           const hasNewer = newestKey !== null && newestKey > newerThanKey;
           if (hasNewer) {
