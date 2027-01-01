@@ -108,6 +108,16 @@ export const parseMs = (
   return Number.isFinite(n) && n >= 0 ? n : fallback;
 };
 
+// Resolve the presigned PUT URL TTL (seconds) from S3_PUT_URL_TTL. This is the
+// single resolver used by both the signing path (postStorage, which hands the
+// value straight to the AWS SDK as expiresIn) and the GC grace (minObjectTimeout),
+// so the grace always covers the lifetime of the URL actually issued. Unset,
+// empty, or non-numeric values fall back to the default, exactly as parseMs
+// treats any other duration env var. Keeping one resolver removes the divergent
+// parse that let issue #175 slip through.
+export const resolveS3PutUrlTtlSec = (): number =>
+  parseMs(process.env.S3_PUT_URL_TTL, DEFAULT_S3_PUT_URL_TTL);
+
 // Parse a comma-separated CORS_ORIGIN allow-list, or `true` (reflect any origin)
 // when it is unset.
 export const parseCorsOrigin = (

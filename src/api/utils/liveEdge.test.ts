@@ -60,6 +60,16 @@ describe('liveEdge', () => {
     expect(newestEnd('f')).toBe(key(4));
   });
 
+  it('reports the newest end as written, not the normalised ts_end key', () => {
+    const inclusive = {
+      ...(seg(3) as object),
+      timerange: '[3:0_4:0]',
+      ts_end: '00000000004000000001'
+    } as never;
+    primeLiveEdge('f', liveEdgeVersion('f'), [inclusive], CAP);
+    expect(newestEnd('f')).toBe(key(4));
+  });
+
   it('adds written segments, keeps order, and replaces a re-posted one', () => {
     primeLiveEdge('f', liveEdgeVersion('f'), newestFirst(1, 3), CAP);
     recordSegments('f', [seg(4)]);
