@@ -17,14 +17,24 @@ const RECLAIM_BATCH = 1000;
 // Most rows one lookup may return, sent explicitly so that a response shorter
 // than this is known to be complete. (With no limit, CouchDB would silently
 // apply a lower configured query_limit; an explicit limit above it is an
-// error.) Well above RECLAIM_BATCH, so one lookup normally resolves a batch even
-// when its objects are referenced by several flows.
+// error, and the lookup is sent again with the server's maximum.) Well above
+// RECLAIM_BATCH, so one lookup normally resolves a batch even when its objects
+// are referenced by several flows.
 const LOOKUP_LIMIT = 10_000;
+
+// The maximum CouchDB names when it refuses a limit above its query_limit.
+const serverMaxLimit = (e: unknown): number | undefined => {
+  const { error, reason } = e as { error?: string; reason?: string };
+  if (error !== 'query_parse_error') return undefined;
+  const max = /^Limit is too large, must not exceed (\d+)$/.exec(reason ?? '');
+  return max ? Number(max[1]) : undefined;
+};
 
 const findUnreferencedObjects = async (
   objectIds: string[]
 ): Promise<string[]> => {
   const unreferenced: string[] = [];
+  let limit = LOOKUP_LIMIT;
   // SEGMENTS_OBJECT_INDEX is queried as a view, with one key per object_id,
   // rather than through Mango: Mango cannot turn $in into index ranges, so it
   // reads the whole index for every batch. The index has a row per (non-deleted)
@@ -33,25 +43,35 @@ const findUnreferencedObjects = async (
   //
   // Safety invariant (no live object is ever wrongly reclaimed): an object_id is
   // declared unreferenced ONLY when a complete response to a lookup that still
-  // INCLUDED it has no row for it. A response that fills the limit may be cut
-  // short, so it only rules ids out and the rest are looked up again. Anything
-  // other than a well-formed response throws, and nothing is reclaimed.
+  // INCLUDED it has no row for it. A response that fills the limit sent with
+  // that lookup may be cut short, so it only rules ids out and the rest are
+  // looked up again. Apart from a refused limit, anything other than a
+  // well-formed response throws, and nothing in the batch is reclaimed.
   for (let i = 0; i < objectIds.length; i += RECLAIM_BATCH) {
     const remaining = new Set(objectIds.slice(i, i + RECLAIM_BATCH));
     while (remaining.size > 0) {
       const before = remaining.size;
-      const res = await withCouchRetry(() =>
-        segmentsClient.view<null>(
-          SEGMENTS_OBJECT_INDEX.ddoc,
-          SEGMENTS_OBJECT_INDEX.name,
-          {
-            // Index keys are arrays; a bare string would match nothing.
-            keys: [...remaining].map((id) => [id]),
-            reduce: false,
-            limit: LOOKUP_LIMIT
-          }
-        )
-      );
+      let res;
+      try {
+        res = await withCouchRetry(() =>
+          segmentsClient.view<null>(
+            SEGMENTS_OBJECT_INDEX.ddoc,
+            SEGMENTS_OBJECT_INDEX.name,
+            {
+              // Index keys are arrays; a bare string would match nothing.
+              keys: [...remaining].map((id) => [id]),
+              reduce: false,
+              limit
+            }
+          )
+        );
+      } catch (e: unknown) {
+        const max = serverMaxLimit(e);
+        // Only ever lower the limit, so that this cannot loop.
+        if (max === undefined || max < 1 || max >= limit) throw e;
+        limit = max;
+        continue;
+      }
       // nano resolves with '' when CouchDB fails part-way through a 200 response
       // and the JSON is cut off.
       if (!Array.isArray(res?.rows)) {
@@ -61,7 +81,7 @@ const findUnreferencedObjects = async (
         const objectId = (row.key as unknown as [string])[0];
         remaining.delete(objectId);
       }
-      if (res.rows.length < LOOKUP_LIMIT) {
+      if (res.rows.length < limit) {
         // Complete: no surviving segment references any remaining id.
         for (const id of remaining) unreferenced.push(id);
         break;

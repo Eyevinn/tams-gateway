@@ -21,13 +21,28 @@ const s3Delete = deleteS3Objects as unknown as Mock;
 
 type ViewParams = { keys: unknown[]; reduce: boolean; limit: number };
 
+// A 400 from CouchDB, as nano reports it.
+const limitError = (reason: string) =>
+  Object.assign(new Error(reason), {
+    statusCode: 400,
+    error: 'query_parse_error',
+    reason
+  });
+
 // Mock the object-id index, queried as a view, against a `referenced` map
 // (object_id -> how many surviving segments reference it). As in CouchDB, the
 // index keys are one-element arrays, so any other key shape matches nothing,
 // rows come back in the order of the requested keys, and `limit` cuts them off.
-const mockReferenced = (referenced: Record<string, number>) => {
+// A `limit` above the server's `queryLimit` is refused.
+const mockReferenced = (
+  referenced: Record<string, number>,
+  queryLimit = Infinity
+) => {
   view.mockImplementation(
     async (_ddoc: string, _name: string, q: ViewParams) => {
+      if (q.limit > queryLimit) {
+        throw limitError(`Limit is too large, must not exceed ${queryLimit}`);
+      }
       const rows: { id: string; key: string[]; value: null }[] = [];
       for (const key of q.keys) {
         if (!Array.isArray(key) || key.length !== 1) continue;
@@ -100,6 +115,38 @@ describe('reclaimUnreferencedObjects', () => {
     expect(s3Delete.mock.calls[0][0]).toEqual(
       ids.filter((_, i) => i % 7 !== 0)
     );
+  });
+
+  it('asks again within a lower server query_limit, and keeps to it', async () => {
+    const ids = Array.from({ length: 2500 }, (_, i) => `b/o${i}`);
+    mockReferenced({ 'b/o0': 1 }, 5000);
+    await reclaimUnreferencedObjects(ids);
+
+    expect(view.mock.calls.map((call) => call[2].limit)).toEqual([
+      10_000, 5000, 5000, 5000
+    ]);
+    expect(s3Delete.mock.calls[0][0]).toEqual(ids.slice(1));
+  });
+
+  it('judges a response complete by the limit it sent, not the one it first asked for', async () => {
+    // o1's segments fill the 5 rows the server allows, so o2 is cut off.
+    mockReferenced({ 'b/o1': 5, 'b/o2': 1 }, 5);
+    await reclaimUnreferencedObjects(['b/o1', 'b/o2', 'b/o3']);
+
+    expect(s3Delete).toHaveBeenCalledTimes(1);
+    expect(s3Delete.mock.calls[0][0]).toEqual(['b/o3']);
+  });
+
+  it.each([
+    ['fails for another reason', 'Invalid value for integer'],
+    ['names no lower limit', 'Limit is too large, must not exceed 10000'],
+    ['names a limit of zero', 'Limit is too large, must not exceed 0']
+  ])('reclaims nothing when the lookup %s', async (_, reason) => {
+    view.mockRejectedValue(limitError(reason));
+    await expect(reclaimUnreferencedObjects(['b/o1'])).rejects.toThrow(reason);
+
+    expect(view).toHaveBeenCalledTimes(1);
+    expect(s3Delete).not.toHaveBeenCalled();
   });
 
   it('ignores a row for an equivalent but different object_id', async () => {
