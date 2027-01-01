@@ -235,8 +235,10 @@ part of the TAMS spec), a presigned GET URL in the same store as its PUT URL, so
 client can check an upload before it registers the segment. It lasts as long as
 the gateway keeps an unregistered object (20 minutes by default), up to 7 days. It
 is signed for GET only, so a HEAD request on it is refused. Objects allocated just
-before an upgrade to this behaviour have no record, so for a short cutover window after the `allocations` database is first
-created a record-less, never-registered object is still accepted.
+before an upgrade to this behaviour have no record, so for a short cutover window
+after the `allocations` database is first created a record-less, never-registered
+object is still accepted. An object whose record has been removed is not accepted
+this way.
 
 `GET /flows/{id}/segments` is paged: pass `limit` to cap the page size, and follow
 the `Link: <...>; rel="next"` response header (or pass the `X-Paging-NextKey` value

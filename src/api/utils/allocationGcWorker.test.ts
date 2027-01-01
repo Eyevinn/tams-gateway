@@ -75,6 +75,13 @@ class FakeSegments {
         .map((object_id) => ({ object_id }))
     };
   });
+  view = vi.fn(
+    async (_ddoc: string, _name: string, q: { keys: [string][] }) => ({
+      rows: q.keys
+        .filter(([id]) => this.referenced.has(id))
+        .map((key) => ({ id: key[0], key, value: null }))
+    })
+  );
 }
 
 // Stand-in for the pending_reclaims client: rows are ids awaiting a retry.
@@ -106,7 +113,9 @@ vi.mock('../../db/client', () => ({
     destroy: (id: string, rev: string) => allocations.destroy(id, rev)
   },
   segmentsClient: {
-    find: (q: ObjectQuery) => segments.find(q)
+    find: (q: ObjectQuery) => segments.find(q),
+    view: (ddoc: string, name: string, q: { keys: [string][] }) =>
+      segments.view(ddoc, name, q)
   },
   pendingReclaimsClient: {
     list: () => pending.list(),
