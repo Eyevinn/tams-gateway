@@ -100,6 +100,29 @@ describe('loadConfig', () => {
     delete process.env.S3_PUT_URL_TTL;
   });
 
+  it.each(['0', '-0', '0.5', '900.5', '604800.5', '604801'])(
+    'refuses to start with S3_PUT_URL_TTL=%s',
+    (value) => {
+      process.env.S3_PUT_URL_TTL = value;
+      expect(() => loadConfig()).toThrow(
+        `S3_PUT_URL_TTL must be a whole number of seconds from 1 to 604800, got "${value}"`
+      );
+    }
+  );
+
+  it.each(['1', '604800'])('accepts S3_PUT_URL_TTL=%s', (value) => {
+    process.env.S3_PUT_URL_TTL = value;
+    expect(loadConfig().s3PutUrlTtl).toBe(Number(value));
+  });
+
+  it.each(['', ' ', 'abc', '-1', 'Infinity'])(
+    'falls back to the default for S3_PUT_URL_TTL="%s"',
+    (value) => {
+      process.env.S3_PUT_URL_TTL = value;
+      expect(loadConfig().s3PutUrlTtl).toBe(900);
+    }
+  );
+
   it('defaults and parses the long-poll limits', () => {
     delete process.env.LONG_POLL_MAX_WAIT_MS;
     delete process.env.LONG_POLL_MAX_WAITERS;

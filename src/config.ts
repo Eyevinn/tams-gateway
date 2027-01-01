@@ -3,7 +3,8 @@
 // loadConfig() is called once at startup (not at import time, so tests that
 // import modules without a full environment do not fail). It validates the
 // required environment variables and fails fast with a clear message listing
-// everything that is missing.
+// everything that is missing, and refuses an S3_PUT_URL_TTL that would break
+// storage allocation.
 
 import Logger from './utils/Logger';
 
@@ -51,6 +52,8 @@ export const DEFAULT_LIVE_RECENCY_WINDOW = 30;
 // Presigned PUT URL TTL default (seconds). 900s matches the AWS SDK default, so
 // the allocation endpoint behaves exactly as before unless S3_PUT_URL_TTL is set.
 export const DEFAULT_S3_PUT_URL_TTL = 900;
+// Longest presigned URL lifetime SigV4 allows (seconds, 7 days).
+export const MAX_S3_PUT_URL_TTL = 604800;
 // Live playlist span in seconds: a DVR window ending at the live edge (default
 // 5 minutes), not the whole flow. Big enough for a few -10s jumps.
 export const DEFAULT_LIVE_WINDOW_SEC = 300;
@@ -163,6 +166,19 @@ export const loadConfig = (): Config => {
     );
   }
 
+  // Checked here rather than in the resolver, which runs per request. Above the
+  // maximum the presigner throws; 0 or a fraction yields a URL the store rejects.
+  const s3PutUrlTtl = resolveS3PutUrlTtlSec();
+  if (
+    !Number.isInteger(s3PutUrlTtl) ||
+    s3PutUrlTtl < 1 ||
+    s3PutUrlTtl > MAX_S3_PUT_URL_TTL
+  ) {
+    throw new Error(
+      `S3_PUT_URL_TTL must be a whole number of seconds from 1 to ${MAX_S3_PUT_URL_TTL}, got "${process.env.S3_PUT_URL_TTL}"`
+    );
+  }
+
   return {
     port: process.env.PORT ? Number(process.env.PORT) : DEFAULT_PORT,
     awsRegion: process.env.AWS_REGION || DEFAULT_AWS_REGION,
@@ -175,9 +191,7 @@ export const loadConfig = (): Config => {
     liveRecencyWindow: process.env.LIVE_RECENCY_WINDOW
       ? Number(process.env.LIVE_RECENCY_WINDOW)
       : DEFAULT_LIVE_RECENCY_WINDOW,
-    s3PutUrlTtl: process.env.S3_PUT_URL_TTL
-      ? Number(process.env.S3_PUT_URL_TTL)
-      : DEFAULT_S3_PUT_URL_TTL,
+    s3PutUrlTtl,
     enableUi: parseBool(process.env.ENABLE_UI, DEFAULT_ENABLE_UI),
     keepAliveTimeoutMs: parseMs(
       process.env.KEEP_ALIVE_TIMEOUT_MS,
