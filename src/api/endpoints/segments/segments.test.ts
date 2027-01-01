@@ -613,15 +613,76 @@ describe('postSegments allocation guard (#126)', () => {
 
     expect(res.statusCode).toBe(201);
     // Bulk by design: one allocations fetch, no segments lookup (no misses),
-    // one allocations bulk-delete (criterion 9). No object-storage access (c8).
+    // one bulk renewal and one bulk delete (criterion 9). No object-storage access (c8).
     expect(allocClient.fetch).toHaveBeenCalledTimes(1);
     expect(mockClient.view).not.toHaveBeenCalled();
     expect(createS3URL).not.toHaveBeenCalled();
-    expect(allocClient.bulk).toHaveBeenCalledTimes(1);
-    const deleted = allocClient.bulk.mock.calls[0][0].docs;
+    expect(allocClient.bulk).toHaveBeenCalledTimes(2);
+    const deleted = allocClient.bulk.mock.calls[1][0].docs;
     expect(deleted).toEqual([
       { _id: 'bucket/obj-1', _rev: '1-alloc', _deleted: true }
     ]);
+    await app.close();
+  });
+
+  it('renews the record before writing the segment, and deletes the renewal', async () => {
+    allocClient.fetch.mockImplementation(async ({ keys }) =>
+      allocFetchResponse(keys, {
+        'bucket/obj-1': { flow_id: 'flow-1', rev: '1-alloc' }
+      })
+    );
+    allocClient.bulk.mockResolvedValueOnce([
+      { id: 'bucket/obj-1', rev: '2-renewed' }
+    ]);
+    const before = Date.now();
+
+    const app = buildApp(postSegments);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/segments',
+      payload: SEGMENT
+    });
+
+    expect(res.statusCode).toBe(201);
+    const [renewed] = allocClient.bulk.mock.calls[0][0].docs;
+    expect(renewed).toMatchObject({ _id: 'bucket/obj-1', _rev: '1-alloc' });
+    expect(renewed.allocated_at).toBeGreaterThanOrEqual(before);
+    expect(allocClient.bulk.mock.invocationCallOrder[0]).toBeLessThan(
+      mockClient.bulk.mock.invocationCallOrder[0]
+    );
+    expect(allocClient.bulk.mock.calls[1][0].docs).toEqual([
+      { _id: 'bucket/obj-1', _rev: '2-renewed', _deleted: true }
+    ]);
+    await app.close();
+  });
+
+  it('refuses an object whose record is removed before the renewal, writing nothing', async () => {
+    allocClient.fetch
+      .mockImplementationOnce(async ({ keys }) =>
+        allocFetchResponse(keys, {
+          'bucket/obj-1': { flow_id: 'flow-1', rev: '1-alloc' }
+        })
+      )
+      .mockImplementation(async ({ keys }) => allocFetchResponse(keys));
+    allocClient.bulk.mockResolvedValueOnce([
+      { id: 'bucket/obj-1', error: 'conflict' }
+    ]);
+    mockRegistered([]);
+    allocClient.get.mockResolvedValue({
+      _id: 'cutover',
+      created_at: Date.now() - 100 * 24 * 60 * 60 * 1000
+    });
+
+    const app = buildApp(postSegments);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/segments',
+      payload: SEGMENT
+    });
+
+    expect(res.statusCode).toBe(400);
+    expect(res.json().summary).toContain('is not registered in any flow');
+    expect(mockClient.bulk).not.toHaveBeenCalled();
     await app.close();
   });
 
@@ -883,9 +944,9 @@ describe('postSegments allocation guard (#126)', () => {
     // One fetch for the single distinct object; both segments written.
     expect(allocClient.fetch.mock.calls[0][0].keys).toEqual(['bucket/obj-1']);
     expect(mockClient.bulk.mock.calls[0][0].docs).toHaveLength(2);
-    // The one record is deleted once.
-    expect(allocClient.bulk).toHaveBeenCalledTimes(1);
-    expect(allocClient.bulk.mock.calls[0][0].docs).toHaveLength(1);
+    // The one record is renewed once and deleted once.
+    expect(allocClient.bulk).toHaveBeenCalledTimes(2);
+    expect(allocClient.bulk.mock.calls[1][0].docs).toHaveLength(1);
     await app.close();
   });
 

@@ -188,6 +188,38 @@ describe('postStorage', () => {
     await app.close();
   });
 
+  it('hands out no URL when a record was not written', async () => {
+    allocBulk.mockResolvedValueOnce([
+      { id: 'x', error: 'forbidden', reason: 'read only' }
+    ]);
+    const app = build();
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-7/storage',
+      payload: {}
+    });
+    expect(res.statusCode).toBe(502);
+    expect(res.json().media_objects).toBeUndefined();
+    await app.close();
+  });
+
+  it('hands out URLs when a retried write finds its own records', async () => {
+    allocBulk
+      .mockRejectedValueOnce(
+        Object.assign(new Error('unavailable'), { statusCode: 503 })
+      )
+      .mockResolvedValueOnce([{ id: 'a', error: 'conflict' }]);
+    const app = build();
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-7/storage',
+      payload: { limit: 1 }
+    });
+    expect(res.statusCode).toBe(201);
+    expect(allocBulk).toHaveBeenCalledTimes(2);
+    await app.close();
+  });
+
   it('writes no allocation record when limit is 0', async () => {
     const app = build();
     const res = await app.inject({
