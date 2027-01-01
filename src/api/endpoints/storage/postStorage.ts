@@ -10,10 +10,7 @@ import { resolveS3PutUrlTtlSec } from '../../../config';
 import { allocationsClient } from '../../../db/client';
 import { buildAllocation } from '../../../db/schemas/allocations/Allocation';
 import withCouchRetry from '../../../db/withCouchRetry';
-import {
-  GC_SWEEP_INTERVAL_SEC,
-  MIN_OBJECT_TIMEOUT_SEC
-} from '../../utils/minObjectTimeout';
+import { graceSec } from '../../utils/minObjectTimeout';
 
 const PostStorageErrorBody = Type.Intersect([
   ErrorResponse,
@@ -60,13 +57,12 @@ const opts = {
 const DEFAULT_LIMIT = 1;
 const DEFAULT_CONTENT_TYPE = 'video/mp2t';
 
-// The GET URL lasts as long as the PUT URL, and at least until the allocation GC
-// may reclaim an object that was never registered.
-const s3GetUrlTtl = (): number =>
-  Math.max(
-    resolveS3PutUrlTtlSec(),
-    MIN_OBJECT_TIMEOUT_SEC + GC_SWEEP_INTERVAL_SEC
-  );
+// The longest lifetime a SigV4 presigned URL can have.
+const MAX_PRESIGNED_TTL_SEC = 604800;
+
+// The GET URL lasts as long as the allocation GC keeps an object that was never
+// registered, up to the signing maximum.
+const s3GetUrlTtl = (): number => Math.min(graceSec(), MAX_PRESIGNED_TTL_SEC);
 
 // Map a media object's content type to a file extension so new object keys
 // (and therefore their presigned GET URLs) carry one. ffmpeg 8's HLS demuxer
@@ -123,6 +119,7 @@ const postStorage: FastifyPluginCallback = (fastify, _, next) => {
             { expiresIn: s3GetUrlTtl() },
             store
           ),
+          presigned: true,
           storage_id: store.id
         }
       });

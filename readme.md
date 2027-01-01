@@ -232,8 +232,10 @@ was allocated, or one already registered as a segment in another flow (allowed
 cross-flow reuse); the allocation record is removed when the object is
 registered. Each allocated object also has a `get_url` (gateway extension, not
 part of the TAMS spec), a presigned GET URL in the same store as its PUT URL, so a
-client can check an upload before it registers the segment. Objects allocated just before an upgrade to this behaviour have no
-record, so for a short cutover window after the `allocations` database is first
+client can check an upload before it registers the segment. It lasts as long as
+the gateway keeps an unregistered object (20 minutes by default), up to 7 days. It
+is signed for GET only, so a HEAD request on it is refused. Objects allocated just
+before an upgrade to this behaviour have no record, so for a short cutover window after the `allocations` database is first
 created a record-less, never-registered object is still accepted.
 
 `GET /flows/{id}/segments` is paged: pass `limit` to cap the page size, and follow

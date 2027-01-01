@@ -109,12 +109,15 @@ describe('postStorage', () => {
     await app.close();
   });
 
+  // The allocation GC keeps an unregistered object for the PUT URL TTL (at least
+  // 300 s) plus 300 s. A presigned URL can last 604800 s at most.
   it.each([
-    ['3600', 3600],
-    // The allocation GC may not reclaim the object sooner than this.
-    ['60', 600]
+    ['', 1200],
+    ['60', 600],
+    ['3600', 3900],
+    ['604800', 604800]
   ])(
-    'returns a GET URL in the same store (PUT URL TTL %s s: lasts %i s)',
+    'returns a presigned GET URL in the same store (PUT URL TTL "%s": lasts %i s)',
     async (putTtl, expiresIn) => {
       vi.stubEnv('S3_SECONDARY_ENDPOINT_URL', 'https://second.example.com');
       vi.stubEnv('S3_PUT_URL_TTL', putTtl);
@@ -129,6 +132,7 @@ describe('postStorage', () => {
       const [object] = res.json().media_objects;
       expect(object.get_url).toEqual({
         url: `https://s3.example/${object.object_id}`,
+        presigned: true,
         storage_id: SECONDARY_STORE_ID
       });
       const call = vi
