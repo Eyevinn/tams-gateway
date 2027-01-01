@@ -110,6 +110,19 @@ describe('segmentKeys', () => {
     });
   });
 
+  // Keys are the first instant and the exclusive end, so an inclusive end or an
+  // exclusive start is stored 1ns further on.
+  it('normalises the keys to a half-open range', () => {
+    expect(segmentKeys('(10:0_12:0]')).toEqual({
+      tsStart: toKey(10n * NS + 1n),
+      tsEnd: toKey(12n * NS + 1n)
+    });
+    expect(segmentKeys('[12:0]')).toEqual({
+      tsStart: toKey(12n * NS),
+      tsEnd: toKey(12n * NS + 1n)
+    });
+  });
+
   it('rejects an unbounded range', () => {
     expect(() => segmentKeys('[0:0_')).toThrow();
     expect(() => segmentKeys('_10:0)')).toThrow();
@@ -123,7 +136,8 @@ describe('overlapBounds', () => {
       startBelow: toKey(15n * NS),
       startOp: '$lt',
       endAbove: toKey(5n * NS),
-      endOp: '$gt'
+      endOp: '$gt',
+      empty: false
     });
   });
 
@@ -153,10 +167,30 @@ describe('overlapBounds', () => {
     expect(overlapBounds('(5:0_15:0)').endOp).toBe('$gt');
   });
 
+  it('compares ts_end with the first instant of an exclusive-start query', () => {
+    expect(overlapBounds('(5:0_15:0)').endAbove).toBe(toKey(5n * NS + 1n));
+  });
+
   it('leaves the missing side null for open queries', () => {
     expect(overlapBounds('[5:0_').startBelow).toBeNull();
     expect(overlapBounds('_15:0)').endAbove).toBeNull();
   });
+
+  // AppNote 0008: a timerange is empty if it ends before it starts, or its
+  // start and end are equal and either is exclusive.
+  it.each(['()', '[15:0_15:0)', '(15:0_15:0]', '[15:0_10:0)'])(
+    'flags %s as empty',
+    (timerange) => {
+      expect(overlapBounds(timerange).empty).toBe(true);
+    }
+  );
+
+  it.each(['[15:0]', '[15:0_15:0]', '_', '[15:0_'])(
+    'does not flag %s as empty',
+    (timerange) => {
+      expect(overlapBounds(timerange).empty).toBe(false);
+    }
+  );
 
   it('imposes no constraint for an eternal query', () => {
     const bounds = overlapBounds('_');

@@ -6,7 +6,7 @@ import { v4 as uuidv4 } from 'uuid';
 import createS3URL from '../../utils/createS3URL';
 import { stores } from '../../utils/stores';
 import httpError from '../../utils/http-error';
-import { DEFAULT_S3_PUT_URL_TTL } from '../../../config';
+import { resolveS3PutUrlTtlSec } from '../../../config';
 import { allocationsClient } from '../../../db/client';
 import { buildAllocation } from '../../../db/schemas/allocations/Allocation';
 import withCouchRetry from '../../../db/withCouchRetry';
@@ -32,8 +32,11 @@ const PostStorageBody = Type.Object({
   limit: Type.Optional(Type.Integer({ minimum: 0, maximum: MAX_LIMIT })),
   content_type: Type.Optional(Type.String()),
   // The storage backend to allocate in (/service/storage-backends); the default
-  // store when absent.
-  storage_id: Type.Optional(Type.String())
+  // store when absent or null. One schema with both types: a union would make
+  // AJV coerce null to "" or "" to null.
+  storage_id: Type.Optional(
+    Type.Unsafe<string | null>({ type: ['string', 'null'] })
+  )
 });
 
 const PostStorageReply = Storage;
@@ -57,19 +60,13 @@ const opts = {
 const DEFAULT_LIMIT = 1;
 const DEFAULT_CONTENT_TYPE = 'video/mp2t';
 
-// Endpoint plugins read runtime config from the environment directly (same
-// pattern as createS3URL and getHlsPlaylist), so the PUT URL TTL is resolved
-// here rather than threaded through the API builder. 900s matches the SDK
-// default, so the lifetime is unchanged unless S3_PUT_URL_TTL is set (#129).
-const s3PutUrlTtl = (): number =>
-  process.env.S3_PUT_URL_TTL
-    ? Number(process.env.S3_PUT_URL_TTL)
-    : DEFAULT_S3_PUT_URL_TTL;
-
 // The GET URL lasts as long as the PUT URL, and at least until the allocation GC
 // may reclaim an object that was never registered.
 const s3GetUrlTtl = (): number =>
-  Math.max(s3PutUrlTtl(), MIN_OBJECT_TIMEOUT_SEC + GC_SWEEP_INTERVAL_SEC);
+  Math.max(
+    resolveS3PutUrlTtlSec(),
+    MIN_OBJECT_TIMEOUT_SEC + GC_SWEEP_INTERVAL_SEC
+  );
 
 // Map a media object's content type to a file extension so new object keys
 // (and therefore their presigned GET URLs) carry one. ffmpeg 8's HLS demuxer
@@ -94,7 +91,7 @@ const postStorage: FastifyPluginCallback = (fastify, _, next) => {
   }>('/flows/:id/storage', opts, async (request, reply) => {
     const { id } = request.params;
     const bucket = process.env.S3_BUCKET as string;
-    const { storage_id } = request.body;
+    const storage_id = request.body.storage_id ?? undefined;
     const store =
       storage_id === undefined
         ? stores()[0]
@@ -114,7 +111,7 @@ const postStorage: FastifyPluginCallback = (fastify, _, next) => {
           url: await createS3URL(
             'PUT',
             object_id,
-            { expiresIn: s3PutUrlTtl() },
+            { expiresIn: resolveS3PutUrlTtlSec() },
             store
           ),
           'content-type': contentType

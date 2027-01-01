@@ -20,7 +20,7 @@ vi.mock('../../../db/client', () => ({
 
 import postStorage from './postStorage';
 import createS3URL from '../../utils/createS3URL';
-import { SECONDARY_STORE_ID } from '../../utils/stores';
+import { DEFAULT_STORE_ID, SECONDARY_STORE_ID } from '../../utils/stores';
 import { allocationsClient } from '../../../db/client';
 
 const allocBulk = (allocationsClient as unknown as { bulk: Mock }).bulk;
@@ -141,7 +141,21 @@ describe('postStorage', () => {
     }
   );
 
-  it.each([SECONDARY_STORE_ID, ''])(
+  it('treats a null storage_id as no choice', async () => {
+    const app = build();
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/storage',
+      payload: { storage_id: null }
+    });
+    expect(res.statusCode).toBe(201);
+    expect(vi.mocked(createS3URL).mock.lastCall?.[3]?.id).toBe(
+      DEFAULT_STORE_ID
+    );
+    await app.close();
+  });
+
+  it.each([SECONDARY_STORE_ID, '', ' '])(
     'rejects storage_id "%s", which is not configured, and records no allocation',
     async (storage_id) => {
       const app = build();

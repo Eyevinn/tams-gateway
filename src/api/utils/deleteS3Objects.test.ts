@@ -114,6 +114,27 @@ describe('deleteS3Objects', () => {
     ]);
   });
 
+  // What Node raises when every address of a host refuses the connection.
+  it('says why a request failed when the error has no message', async () => {
+    sendMock.mockRejectedValue(
+      Object.assign(new AggregateError([], ''), { code: 'ECONNREFUSED' })
+    );
+
+    const { errors } = await deleteS3Objects(['b/a']);
+
+    expect(errors[0].message).toMatch(/: ECONNREFUSED$/);
+  });
+
+  it('falls back to the code of a per-object error with an empty message', async () => {
+    sendMock.mockResolvedValue({
+      Errors: [{ Key: 'a', Code: 'AccessDenied', Message: '' }]
+    });
+
+    const { errors } = await deleteS3Objects(['b/a']);
+
+    expect(errors[0].message).toBe('AccessDenied');
+  });
+
   it('rejects malformed object_ids without sending them to S3', async () => {
     sendMock.mockResolvedValue({ Deleted: [{ Key: 'ok' }], Errors: [] });
 
