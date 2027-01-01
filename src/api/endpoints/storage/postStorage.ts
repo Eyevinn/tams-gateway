@@ -6,7 +6,7 @@ import { v4 as uuidv4 } from 'uuid';
 import createS3URL from '../../utils/createS3URL';
 import { stores } from '../../utils/stores';
 import httpError from '../../utils/http-error';
-import { DEFAULT_S3_PUT_URL_TTL } from '../../../config';
+import { resolveS3PutUrlTtlSec } from '../../../config';
 import { allocationsClient } from '../../../db/client';
 import { buildAllocation } from '../../../db/schemas/allocations/Allocation';
 import withCouchRetry from '../../../db/withCouchRetry';
@@ -52,15 +52,6 @@ const opts = {
 const DEFAULT_LIMIT = 1;
 const DEFAULT_CONTENT_TYPE = 'video/mp2t';
 
-// Endpoint plugins read runtime config from the environment directly (same
-// pattern as createS3URL and getHlsPlaylist), so the PUT URL TTL is resolved
-// here rather than threaded through the API builder. 900s matches the SDK
-// default, so the lifetime is unchanged unless S3_PUT_URL_TTL is set (#129).
-const s3PutUrlTtl = (): number =>
-  process.env.S3_PUT_URL_TTL
-    ? Number(process.env.S3_PUT_URL_TTL)
-    : DEFAULT_S3_PUT_URL_TTL;
-
 // Map a media object's content type to a file extension so new object keys
 // (and therefore their presigned GET URLs) carry one. ffmpeg 8's HLS demuxer
 // rejects segment URIs without a known extension by default. Unknown content
@@ -103,7 +94,7 @@ const postStorage: FastifyPluginCallback = (fastify, _, next) => {
           url: await createS3URL(
             'PUT',
             object_id,
-            { expiresIn: s3PutUrlTtl() },
+            { expiresIn: resolveS3PutUrlTtlSec() },
             store
           ),
           'content-type': contentType

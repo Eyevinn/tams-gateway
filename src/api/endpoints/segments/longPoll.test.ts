@@ -49,6 +49,7 @@ vi.mock('../../utils/createS3URL', () => ({
 
 import { segmentsClient } from '../../../db/client';
 import { heldCount } from '../../utils/segmentNotifier';
+import { segmentKeys } from '../../utils/timerange';
 import postSegments from './postSegments';
 import listSegments from './listSegments';
 
@@ -65,6 +66,17 @@ const doc = (startSec: number, endSec: number) => ({
   ts_start: key(startSec),
   ts_end: key(endSec)
 });
+// The same segment with an inclusive end, whose ts_end key is 1ns further on.
+const inclusiveDoc = (startSec: number, endSec: number) => {
+  const timerange = `[${startSec}:0_${endSec}:0]`;
+  const { tsStart, tsEnd } = segmentKeys(timerange);
+  return {
+    ...doc(startSec, endSec),
+    timerange,
+    ts_start: tsStart,
+    ts_end: tsEnd
+  };
+};
 
 // The flow's segments as the mock store holds them; find answers from it.
 let store: ReturnType<typeof doc>[] = [];
@@ -157,6 +169,15 @@ describe('listSegments long-poll', () => {
     expect(res.headers['x-paging-count']).toBe('2');
     expect(res.headers['server-timing']).toContain('held;dur=');
     expect(heldCount()).toBe(0);
+  });
+
+  it('holds when newer_than is the inclusive end of the newest segment', async () => {
+    store = [inclusiveDoc(0, 10)];
+    await build();
+    const pending = list('wait_ms=300&newer_than=10:0');
+    await flush();
+    expect(heldCount()).toBe(1);
+    expect((await pending).statusCode).toBe(200);
   });
 
   it('shutdown releases held waiters at once with the current listing', async () => {
