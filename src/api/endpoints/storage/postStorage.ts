@@ -28,8 +28,11 @@ const PostStorageBody = Type.Object({
   limit: Type.Optional(Type.Integer({ minimum: 0, maximum: MAX_LIMIT })),
   content_type: Type.Optional(Type.String()),
   // The storage backend to allocate in (/service/storage-backends); the default
-  // store when absent.
-  storage_id: Type.Optional(Type.String())
+  // store when absent or null. One schema with both types: a union would make
+  // AJV coerce null to "" or "" to null.
+  storage_id: Type.Optional(
+    Type.Unsafe<string | null>({ type: ['string', 'null'] })
+  )
 });
 
 const PostStorageReply = Storage;
@@ -74,7 +77,7 @@ const postStorage: FastifyPluginCallback = (fastify, _, next) => {
   }>('/flows/:id/storage', opts, async (request, reply) => {
     const { id } = request.params;
     const bucket = process.env.S3_BUCKET as string;
-    const { storage_id } = request.body;
+    const storage_id = request.body.storage_id ?? undefined;
     const store =
       storage_id === undefined
         ? stores()[0]
