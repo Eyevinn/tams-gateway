@@ -68,6 +68,16 @@ API_TOKEN=<API_TOKEN>
 `S3_BUCKET` must already exist; the gateway allocates object keys within it and
 never creates buckets.
 
+To use a second S3-compatible store beside the default one, set
+`S3_SECONDARY_ENDPOINT_URL`, `S3_SECONDARY_ACCESS_KEY_ID` and
+`S3_SECONDARY_SECRET_ACCESS_KEY` (and `S3_SECONDARY_REGION`, default `auto`). A
+bucket named `S3_BUCKET` must exist there too. Allocate in it by passing its
+`storage_id` (see `/service/storage-backends`) to `POST /flows/{id}/storage`.
+Segments list one `get_urls` entry per store, the default store first; an object
+may be in only one of them, so try them in order. Add `verbose_storage=true` to
+the segment listing to get each entry's `storage_id`. Deletes go to both. HLS
+output uses the default store only.
+
 Optional variables: `PORT` (default `8000`), `AWS_REGION` (default
 `eu-north-1`), `CORS_ORIGIN` (comma-separated allowlist), `LOG_LEVEL`,
 `ENABLE_UI` (default `true`, serves the inspector UI at `/ui`), `HLS_URL_TTL`
@@ -96,7 +106,9 @@ it is safe to run several gateway instances.
   `POST /flows/{id}/storage` but never registered as Flow Segments, so
   allocated-but-unregistered objects do not leak. It sweeps for allocation
   records older than the advertised `min_object_timeout` plus one sweep interval
-  and reclaims each object no surviving segment references. Tunables:
+  and reclaims each object no surviving segment references. Each sweep first
+  retries the objects a store failed to delete, whichever worker deleted them;
+  their ids are kept in the `pending_reclaims` database. Tunables:
   `ALLOCATION_GC_POLL_MS` (default `300000`, sweep interval) and
   `ALLOCATION_GC_LEASE_MS` (default equals the sweep interval, sweep lease
   duration).
@@ -193,7 +205,7 @@ The gateway exposes the TAMS resources:
 | `DELETE /flows/{id}`                                | Delete a flow and its segments                            |
 | `GET /sources`                                      | List sources                                              |
 | `GET /sources/{id}`                                 | Get a source                                              |
-| `POST /flows/{id}/storage`                          | Allocate storage and get presigned PUT URLs               |
+| `POST /flows/{id}/storage`                          | Allocate storage and get presigned PUT and GET URLs       |
 | `POST /flows/{id}/segments`                         | Register a segment for a flow                             |
 | `GET /flows/{id}/segments?timerange=[start_end)`    | List a flow's segments, optionally filtered by range      |
 | `DELETE /flows/{id}/segments?timerange=[start_end)` | Delete segments completely covered by the timerange       |
@@ -218,10 +230,15 @@ a presigned PUT URL for in a dedicated `allocations` database (keyed by
 `object_id`). `POST /flows/{id}/segments` then only registers an object this flow
 was allocated, or one already registered as a segment in another flow (allowed
 cross-flow reuse); the allocation record is removed when the object is
-registered. Objects allocated just before an upgrade to this behaviour have no
-record, so for a short cutover window after the `allocations` database is first
-created a record-less, never-registered object is still accepted. An object
-whose record has been removed is not accepted this way.
+registered. Each allocated object also has a `get_url` (gateway extension, not
+part of the TAMS spec), a presigned GET URL in the same store as its PUT URL, so a
+client can check an upload before it registers the segment. It lasts as long as
+the gateway keeps an unregistered object (20 minutes by default), up to 7 days. It
+is signed for GET only, so a HEAD request on it is refused. Objects allocated just
+before an upgrade to this behaviour have no record, so for a short cutover window
+after the `allocations` database is first created a record-less, never-registered
+object is still accepted. An object whose record has been removed is not accepted
+this way.
 
 `GET /flows/{id}/segments` is paged: pass `limit` to cap the page size, and follow
 the `Link: <...>; rel="next"` response header (or pass the `X-Paging-NextKey` value

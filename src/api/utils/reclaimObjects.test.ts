@@ -1,7 +1,16 @@
-import { describe, it, expect, beforeEach, vi, type Mock } from 'vitest';
+import {
+  describe,
+  it,
+  expect,
+  beforeEach,
+  afterEach,
+  vi,
+  type Mock
+} from 'vitest';
 
 vi.mock('../../db/client', () => ({
-  segmentsClient: { view: vi.fn() }
+  segmentsClient: { view: vi.fn() },
+  pendingReclaimsClient: { bulk: vi.fn(async () => []), list: vi.fn() }
 }));
 vi.mock('./deleteS3Objects', () => ({
   __esModule: true,
@@ -12,12 +21,16 @@ vi.mock('../../utils/Logger', () => ({
   default: { red: vi.fn() }
 }));
 
-import { segmentsClient } from '../../db/client';
+import { pendingReclaimsClient, segmentsClient } from '../../db/client';
+import Logger from '../../utils/Logger';
 import deleteS3Objects from './deleteS3Objects';
-import reclaimUnreferencedObjects from './reclaimObjects';
+import reclaimUnreferencedObjects, {
+  retryPendingReclaims
+} from './reclaimObjects';
 
 const view = segmentsClient.view as unknown as Mock;
 const s3Delete = deleteS3Objects as unknown as Mock;
+const pending = pendingReclaimsClient as unknown as { bulk: Mock; list: Mock };
 
 type ViewParams = { keys: unknown[]; reduce: boolean; limit: number };
 
@@ -196,5 +209,119 @@ describe('reclaimUnreferencedObjects', () => {
     await reclaimUnreferencedObjects(['b/o1', 'b/o1', 'b/o2']);
     expect(view.mock.calls[0][2].keys).toEqual([['b/o1'], ['b/o2']]);
     expect(s3Delete.mock.calls[0][0].sort()).toEqual(['b/o1', 'b/o2']);
+  });
+});
+
+describe('objects a store fails to delete', () => {
+  const failing = (...ids: string[]) =>
+    s3Delete.mockImplementation(async (objectIds: string[]) => ({
+      deleted: objectIds.filter((id) => !ids.includes(id)),
+      errors: objectIds
+        .filter((id) => ids.includes(id))
+        .map((object_id) => ({ object_id, message: 'down' }))
+    }));
+  const row = (id: string) => ({ id, key: id, value: { rev: `1-${id}` } });
+
+  const savedBucket = process.env.S3_BUCKET;
+  afterEach(() => {
+    if (savedBucket === undefined) delete process.env.S3_BUCKET;
+    else process.env.S3_BUCKET = savedBucket;
+  });
+
+  beforeEach(() => {
+    process.env.S3_BUCKET = 'b';
+    vi.clearAllMocks();
+    mockReferenced({});
+  });
+
+  it('logs one line for objects that fail alike', async () => {
+    s3Delete.mockResolvedValue({
+      deleted: [],
+      errors: ['b/o1', 'b/o2', 'b/o3'].map((object_id) => ({
+        object_id,
+        message: object_id === 'b/o3' ? 'refused' : 'down'
+      }))
+    });
+    await reclaimUnreferencedObjects(['b/o1', 'b/o2', 'b/o3']);
+
+    expect((Logger.red as Mock).mock.calls.flat()).toEqual([
+      'Failed to delete 2 media object(s), first b/o1: down',
+      'Failed to delete 1 media object(s), first b/o3: refused'
+    ]);
+  });
+
+  it('does not keep an id with no key, which can never be deleted', async () => {
+    s3Delete.mockResolvedValue({
+      deleted: [],
+      errors: [{ object_id: 'b/', message: 'malformed' }]
+    });
+    await reclaimUnreferencedObjects(['b/']);
+
+    expect(pending.bulk).not.toHaveBeenCalled();
+  });
+
+  it('keeps only the failed ones to retry', async () => {
+    failing('b/2');
+    await reclaimUnreferencedObjects(['b/1', 'b/2']);
+    expect(pending.bulk).toHaveBeenCalledWith({ docs: [{ _id: 'b/2' }] });
+  });
+
+  it('does not keep one the gateway did not allocate', async () => {
+    failing('no-slash', 'other/1', '_x/1');
+    await reclaimUnreferencedObjects(['no-slash', 'other/1', '_x/1']);
+    expect(pending.bulk).not.toHaveBeenCalled();
+  });
+
+  it('forgets an object once a retry deletes it', async () => {
+    failing('b/2');
+    pending.list.mockResolvedValue({ rows: [row('b/1'), row('b/2')] });
+    await retryPendingReclaims();
+    expect(pending.bulk).toHaveBeenCalledWith({
+      docs: [{ _id: 'b/1', _rev: '1-b/1', _deleted: true }]
+    });
+  });
+
+  it('does not delete an object that is in use again, and forgets it', async () => {
+    failing();
+    mockReferenced({ 'b/1': 1 });
+    pending.list.mockResolvedValue({ rows: [row('b/1')] });
+    await retryPendingReclaims();
+    expect(s3Delete).not.toHaveBeenCalled();
+    expect(pending.bulk).toHaveBeenCalledWith({
+      docs: [{ _id: 'b/1', _rev: '1-b/1', _deleted: true }]
+    });
+  });
+
+  it('stops at a page where every delete fails', async () => {
+    const rows = Array.from({ length: 1001 }, (_, i) => row(`b/${i}`));
+    failing(...rows.map((r) => r.id));
+    pending.list.mockResolvedValue({ rows });
+    await retryPendingReclaims();
+    expect(pending.list).toHaveBeenCalledTimes(1);
+    expect(pending.bulk).not.toHaveBeenCalled();
+  });
+
+  it('survives two instances retrying at once', async () => {
+    failing();
+    pending.list.mockResolvedValue({ rows: [row('b/1')] });
+    // The slower one finds the document gone: a per-document conflict.
+    pending.bulk
+      .mockResolvedValueOnce([{ id: 'b/1' }])
+      .mockResolvedValueOnce([{ id: 'b/1', error: 'conflict' }]);
+    await Promise.all([retryPendingReclaims(), retryPendingReclaims()]);
+    for (const [{ docs }] of pending.bulk.mock.calls) {
+      expect(docs).toEqual([{ _id: 'b/1', _rev: '1-b/1', _deleted: true }]);
+    }
+  });
+
+  it('works through every page', async () => {
+    const rows = Array.from({ length: 1001 }, (_, i) => row(`b/${i}`));
+    failing();
+    pending.list
+      .mockResolvedValueOnce({ rows })
+      .mockResolvedValueOnce({ rows: rows.slice(1000) });
+    await retryPendingReclaims();
+    expect(pending.list.mock.calls[1][0].startkey).toBe('b/1000');
+    expect(pending.bulk.mock.calls[1][0].docs).toHaveLength(1);
   });
 });

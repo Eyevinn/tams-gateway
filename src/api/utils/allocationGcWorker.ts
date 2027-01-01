@@ -18,6 +18,9 @@
 // the record is reclaimed (issue #175). The same helper feeds the postSegments
 // cutover window, so the contract and the enforcement cannot drift.
 //
+// Each pass starts by retrying the objects a store failed to delete earlier, here
+// or in the deletion worker (retryPendingReclaims in reclaimObjects.ts).
+//
 // Concurrency: several gateway instances can run this worker. A single lease
 // document in the allocations database (GC_LEASE_ID) gates each sweep via the
 // existing _rev compare-and-swap, so only one instance sweeps at a time. An
@@ -37,7 +40,10 @@ import {
   DBGcLeaseDoc
 } from '../../db/schemas/allocations/Allocation';
 import { graceMs } from './minObjectTimeout';
-import deleteS3Objects from './deleteS3Objects';
+import {
+  deleteObjectsOrRetryLater,
+  retryPendingReclaims
+} from './reclaimObjects';
 import getOrUndefined from '../../db/getOrUndefined';
 import withCouchRetry from '../../db/withCouchRetry';
 import Logger from '../../utils/Logger';
@@ -179,14 +185,11 @@ const reclaimExpired = async (rec: DBAllocationDoc): Promise<boolean> => {
   if (!removed) return false;
   if (referenced) return true; // object is in use; only the record was stale
 
-  const { errors } = await deleteS3Objects([objectId]);
-  if (errors.length > 0) {
-    Logger.red(
-      `Allocation GC: failed to delete object ${errors[0].object_id}: ${errors[0].message}`
-    );
-    return true;
+  // With the record gone nothing else names the object, so a failed delete is
+  // kept to be retried.
+  if (await deleteObjectsOrRetryLater([objectId])) {
+    Logger.black(`Allocation GC: reclaimed unregistered object ${objectId}`);
   }
-  Logger.black(`Allocation GC: reclaimed unregistered object ${objectId}`);
   return true;
 };
 
@@ -214,16 +217,29 @@ const sweepExpired = async (now: number): Promise<void> => {
   }
 };
 
+// One pass under the lease: retry earlier failed deletes, then sweep. A failed
+// retry, such as an unreadable pending_reclaims, does not stop the sweep.
+const runPass = async (now: number): Promise<void> => {
+  if (!(await acquireLease(now))) return;
+  try {
+    await retryPendingReclaims();
+  } catch (err) {
+    Logger.red(
+      `Allocation GC: retry of pending deletes failed: ${
+        err instanceof Error ? err.message : String(err)
+      }`
+    );
+  }
+  await sweepExpired(now);
+};
+
 // One scheduler pass: take the lease, sweep, reschedule. Only the lease holder
 // sweeps; an instance that cannot take the lease simply waits for the next pass.
 const tick = async (): Promise<void> => {
   if (running || stopped) return;
   running = true;
   try {
-    const now = Date.now();
-    if (await acquireLease(now)) {
-      await sweepExpired(now);
-    }
+    await runPass(Date.now());
   } catch (err) {
     Logger.red(
       `Allocation GC: sweep failed: ${
@@ -258,10 +274,7 @@ export const stopAllocationGcWorker = (): void => {
   }
 };
 
-// Exported for tests: run a single sweep pass (lease + drain) synchronously.
+// Exported for tests: run a single pass (lease, retry, drain) synchronously.
 export const __sweepOnce = async (): Promise<void> => {
-  const now = Date.now();
-  if (await acquireLease(now)) {
-    await sweepExpired(now);
-  }
+  await runPass(Date.now());
 };

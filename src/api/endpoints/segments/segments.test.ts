@@ -36,6 +36,7 @@ import {
 import { invalidateWebhookCache } from '../../utils/notifyWebhooks';
 import createS3URL from '../../utils/createS3URL';
 import postSegments from './postSegments';
+import { DEFAULT_STORE_ID, SECONDARY_STORE_ID } from '../../utils/stores';
 import listSegments from './listSegments';
 
 const mockClient = segmentsClient as unknown as {
@@ -1057,6 +1058,34 @@ describe('listSegments', () => {
     await app.close();
   });
 
+  it.each<[string, (string | undefined)[]]>([
+    ['', [undefined, undefined]],
+    ['&verbose_storage=false', [undefined, undefined]],
+    ['&verbose_storage=true', [DEFAULT_STORE_ID, SECONDARY_STORE_ID]]
+  ])(
+    'lists a URL per store, the default store first, for "%s"',
+    async (query, storageIds) => {
+      vi.stubEnv('S3_SECONDARY_ENDPOINT_URL', 'https://second.example.com');
+      mockWindowFind({
+        lookupTsStart: '00000000000000000000',
+        docs: [{ object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' }]
+      });
+
+      const app = buildApp(listSegments);
+      const res = await app.inject({
+        method: 'GET',
+        url: `/flows/flow-1/segments?timerange=[0:0_10:0)${query}`
+      });
+      vi.unstubAllEnvs();
+
+      const [segment] = res.json();
+      expect(
+        segment.get_urls.map((u: { storage_id?: string }) => u.storage_id)
+      ).toEqual(storageIds);
+      await app.close();
+    }
+  );
+
   it('reports step timings and never exposes registered_at', async () => {
     mockWindowFind({
       docs: [
@@ -1373,6 +1402,21 @@ describe('listSegments paging', () => {
     });
 
     expect(res.headers['link']).toContain('presigned=false');
+    await app.close();
+  });
+
+  it('keeps verbose_storage in the Link header', async () => {
+    mockClient.find.mockResolvedValue({
+      docs: [docAt(0), docAt(2), docAt(4)]
+    });
+
+    const app = buildApp(listSegments);
+    const res = await app.inject({
+      method: 'GET',
+      url: '/flows/flow-1/segments?limit=2&verbose_storage=true'
+    });
+
+    expect(res.headers['link']).toContain('verbose_storage=true');
     await app.close();
   });
 

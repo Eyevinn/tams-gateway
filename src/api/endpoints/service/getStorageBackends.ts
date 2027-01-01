@@ -1,10 +1,5 @@
 import { FastifyPluginCallback } from 'fastify';
-import { DEFAULT_AWS_REGION } from '../../../config';
-
-// Fixed identifier for the gateway's single, implicit object-store backend (the
-// pre-provisioned S3_BUCKET). The gateway exposes exactly one backend, so a
-// stable constant id is sufficient and matches the spec's uuid format.
-const BACKEND_ID = '00000000-0000-4000-8000-000000000001';
+import { stores } from '../../utils/stores';
 
 const opts = {
   schema: {
@@ -13,32 +8,31 @@ const opts = {
   }
 };
 
-// Describe the single object-store backend the gateway writes to (S3_BUCKET on
-// the configured S3-compatible endpoint). store_type is the only enum value the
-// spec defines (http_object_store); provider is informative, derived from the
-// endpoint host when an S3_ENDPOINT_URL is set (e.g. MinIO on OSC) or "aws"
-// against native S3.
+// Describe each object store the gateway uses (utils/stores.ts), the default
+// first. store_type is the only enum value the spec defines
+// (http_object_store); provider is informative, derived from the endpoint host
+// when there is one (e.g. MinIO on OSC) or "aws" against native S3.
+const providerOf = (endpoint: string | undefined): string => {
+  if (!endpoint) return 'aws';
+  try {
+    return new URL(endpoint).hostname;
+  } catch {
+    return 'custom';
+  }
+};
+
 const getStorageBackends: FastifyPluginCallback = (fastify, _, next) => {
   fastify.get('/service/storage-backends', opts, async (_request, reply) => {
-    const endpoint = process.env.S3_ENDPOINT_URL;
-    let provider = 'aws';
-    if (endpoint) {
-      try {
-        provider = new URL(endpoint).hostname;
-      } catch {
-        provider = 'custom';
-      }
-    }
-    const backend = {
-      id: BACKEND_ID,
+    const backends = stores().map(({ id, endpoint, region }, i) => ({
+      id,
       label: process.env.S3_BUCKET,
       store_type: 'http_object_store',
-      provider,
-      region: process.env.AWS_REGION || DEFAULT_AWS_REGION,
+      provider: providerOf(endpoint),
+      region,
       store_product: 's3',
-      default_storage: true
-    };
-    reply.code(200).send([backend]);
+      default_storage: i === 0
+    }));
+    reply.code(200).send(backends);
   });
   next();
 };
