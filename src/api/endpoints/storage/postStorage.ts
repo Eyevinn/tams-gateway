@@ -8,6 +8,7 @@ import { resolveS3PutUrlTtlSec } from '../../../config';
 import { allocationsClient } from '../../../db/client';
 import { buildAllocation } from '../../../db/schemas/allocations/Allocation';
 import withCouchRetry from '../../../db/withCouchRetry';
+import httpError from '../../utils/http-error';
 
 const PostStorageErrorBody = Type.Intersect([
   ErrorResponse,
@@ -98,7 +99,18 @@ const postStorage: FastifyPluginCallback = (fastify, _, next) => {
       const docs = media_objects.map((m) =>
         buildAllocation(m.object_id, id, allocatedAt)
       );
-      await withCouchRetry(() => allocationsClient.bulk({ docs }));
+      const results = await withCouchRetry(() =>
+        allocationsClient.bulk({ docs })
+      );
+      // bulk resolves when a single document was refused. The ids are new, so a
+      // conflict is this request's own write, sent again after an error answer.
+      const failed = results.find((r) => r.error && r.error !== 'conflict');
+      if (failed) {
+        throw httpError(
+          502,
+          `failed to record the allocation: ${failed.reason ?? failed.error}`
+        );
+      }
     }
 
     // Per the TAMS spec, allocated storage locations are returned with 201.

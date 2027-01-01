@@ -3,7 +3,10 @@ import { FastifyPluginCallback } from 'fastify';
 import Segment from '../../../db/schemas/segments/Segment';
 import { DBSegment } from '../../../db/schemas/segments/Segments';
 import { segmentsClient, allocationsClient } from '../../../db/client';
-import { CUTOVER_MARKER_ID } from '../../../db/schemas/allocations/Allocation';
+import {
+  CUTOVER_MARKER_ID,
+  DBAllocationDoc
+} from '../../../db/schemas/allocations/Allocation';
 import { SEGMENTS_OBJECT_INDEX } from '../../../db/indexes';
 import getOrUndefined from '../../../db/getOrUndefined';
 import { parseTimeRange, segmentKeys, toKey } from '../../utils/timerange';
@@ -184,12 +187,12 @@ const findUnregisteredObjects = async (
 //     reuse of an existing object);
 //   - no record and never registered -> allowed during the cutover window
 //     (one log line), rejected after it.
-const runAllocationGuard = async (
+const checkAllocations = async (
   flowId: string,
   prepared: PreparedSegment[]
-): Promise<GuardResult> => {
+) => {
   const rejected = new Map<string, string>();
-  const consumable = new Map<string, string>();
+  const consumable = new Map<string, DBAllocationDoc>();
   const objectIds = [...new Set(prepared.map((p) => p.object_id))];
   if (objectIds.length === 0) return { rejected, consumable };
 
@@ -200,7 +203,10 @@ const runAllocationGuard = async (
   );
   // Objects whose record was removed: registered once, or garbage collected.
   const removed = new Set<string>();
-  const recordByObject = new Map<string, { flow_id: string; rev: string }>();
+  const recordByObject = new Map<
+    string,
+    { flow_id: string; doc: DBAllocationDoc }
+  >();
   for (const row of fetched.rows) {
     // fetch rows are a union of found rows ({ id, doc }) and not_found rows
     // ({ key, error }). A removed record is a found row with value.deleted and
@@ -208,11 +214,11 @@ const runAllocationGuard = async (
     const r = row as {
       id?: string;
       value?: { deleted?: boolean };
-      doc?: { flow_id?: string; _rev?: string };
+      doc?: DBAllocationDoc;
     };
     if (r.id && r.value?.deleted) removed.add(r.id);
     if (r.id && r.doc?.flow_id && r.doc._rev) {
-      recordByObject.set(r.id, { flow_id: r.doc.flow_id, rev: r.doc._rev });
+      recordByObject.set(r.id, { flow_id: r.doc.flow_id, doc: r.doc });
     }
   }
 
@@ -222,7 +228,7 @@ const runAllocationGuard = async (
     if (!record) {
       noRecord.push(objectId);
     } else if (record.flow_id === flowId) {
-      consumable.set(objectId, record.rev);
+      consumable.set(objectId, record.doc);
     } else {
       rejected.set(
         objectId,
@@ -261,6 +267,52 @@ const runAllocationGuard = async (
     }
   }
   return { rejected, consumable };
+};
+
+// How often a registration looks again when a record it is about to renew has
+// changed under it.
+const RENEW_ATTEMPTS = 3;
+
+// Run the guard, then restart the age of every record it will consume, before
+// any segment is written. The allocation GC deletes a record against the
+// revision it read and only then the object, so a renewed record makes that
+// delete conflict, or is too young for a later sweep. Without this a sweep that
+// looked for the segment before it was written deletes the object of a segment
+// just registered. A renewal the GC (or another registration) got to first
+// conflicts instead, and the guard looks again. One bulk write, only for objects
+// that still have a record.
+const runAllocationGuard = async (
+  flowId: string,
+  prepared: PreparedSegment[]
+): Promise<GuardResult> => {
+  for (let attempt = 0; attempt < RENEW_ATTEMPTS; attempt++) {
+    const { rejected, consumable } = await checkAllocations(flowId, prepared);
+    const records = [...consumable.values()];
+    const revs = new Map<string, string>();
+    if (records.length === 0) return { rejected, consumable: revs };
+
+    const now = Date.now();
+    const results = await withCouchRetry(() =>
+      allocationsClient.bulk({
+        docs: records.map((record) => ({
+          ...record,
+          // Never earlier: a record may be dated ahead of now.
+          allocated_at: Math.max(record.allocated_at, now)
+        }))
+      })
+    );
+    const failed = results.find((r) => r.error && r.error !== 'conflict');
+    if (failed) {
+      throw new Error(`failed to renew an allocation record: ${failed.reason}`);
+    }
+    if (results.some((r) => r.error)) continue;
+    // bulk preserves the order of the docs it was given.
+    records.forEach((record, i) => {
+      revs.set(record._id, results[i]?.rev ?? (record._rev as string));
+    });
+    return { rejected, consumable: revs };
+  }
+  throw new Error('allocation records kept changing during registration');
 };
 
 // Register a batch of segments with bulk CouchDB I/O instead of a per-segment
