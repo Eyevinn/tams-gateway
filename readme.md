@@ -74,8 +74,9 @@ To use a second S3-compatible store beside the default one, set
 bucket named `S3_BUCKET` must exist there too. Allocate in it by passing its
 `storage_id` (see `/service/storage-backends`) to `POST /flows/{id}/storage`.
 Segments list one `get_urls` entry per store, the default store first; an object
-may be in only one of them, so try them in order. Deletes go to both. HLS output
-uses the default store only.
+may be in only one of them, so try them in order. Add `verbose_storage=true` to
+the segment listing to get each entry's `storage_id`. Deletes go to both. HLS
+output uses the default store only.
 
 Optional variables: `PORT` (default `8000`), `AWS_REGION` (default
 `eu-north-1`), `CORS_ORIGIN` (comma-separated allowlist), `LOG_LEVEL`,

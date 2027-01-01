@@ -1022,26 +1022,33 @@ describe('listSegments', () => {
     await app.close();
   });
 
-  it('lists a URL per store, the default store first', async () => {
-    vi.stubEnv('S3_SECONDARY_ENDPOINT_URL', 'https://second.example.com');
-    mockWindowFind({
-      lookupTsStart: '00000000000000000000',
-      docs: [{ object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' }]
-    });
+  it.each<[string, (string | undefined)[]]>([
+    ['', [undefined, undefined]],
+    ['&verbose_storage=false', [undefined, undefined]],
+    ['&verbose_storage=true', [DEFAULT_STORE_ID, SECONDARY_STORE_ID]]
+  ])(
+    'lists a URL per store, the default store first, for "%s"',
+    async (query, storageIds) => {
+      vi.stubEnv('S3_SECONDARY_ENDPOINT_URL', 'https://second.example.com');
+      mockWindowFind({
+        lookupTsStart: '00000000000000000000',
+        docs: [{ object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' }]
+      });
 
-    const app = buildApp(listSegments);
-    const res = await app.inject({
-      method: 'GET',
-      url: '/flows/flow-1/segments?timerange=[0:0_10:0)'
-    });
-    vi.unstubAllEnvs();
+      const app = buildApp(listSegments);
+      const res = await app.inject({
+        method: 'GET',
+        url: `/flows/flow-1/segments?timerange=[0:0_10:0)${query}`
+      });
+      vi.unstubAllEnvs();
 
-    const [segment] = res.json();
-    expect(
-      segment.get_urls.map((u: { storage_id: string }) => u.storage_id)
-    ).toEqual([DEFAULT_STORE_ID, SECONDARY_STORE_ID]);
-    await app.close();
-  });
+      const [segment] = res.json();
+      expect(
+        segment.get_urls.map((u: { storage_id?: string }) => u.storage_id)
+      ).toEqual(storageIds);
+      await app.close();
+    }
+  );
 
   it('reports step timings and never exposes registered_at', async () => {
     mockWindowFind({
@@ -1080,11 +1087,7 @@ describe('listSegments', () => {
       });
 
       expect(res.json()[0].get_urls).toEqual([
-        {
-          url: 'https://s3.example/signed',
-          presigned: true,
-          storage_id: DEFAULT_STORE_ID
-        }
+        { url: 'https://s3.example/signed', presigned: true }
       ]);
       await app.close();
     }
@@ -1363,6 +1366,21 @@ describe('listSegments paging', () => {
     });
 
     expect(res.headers['link']).toContain('presigned=false');
+    await app.close();
+  });
+
+  it('keeps verbose_storage in the Link header', async () => {
+    mockClient.find.mockResolvedValue({
+      docs: [docAt(0), docAt(2), docAt(4)]
+    });
+
+    const app = buildApp(listSegments);
+    const res = await app.inject({
+      method: 'GET',
+      url: '/flows/flow-1/segments?limit=2&verbose_storage=true'
+    });
+
+    expect(res.headers['link']).toContain('verbose_storage=true');
     await app.close();
   });
 
