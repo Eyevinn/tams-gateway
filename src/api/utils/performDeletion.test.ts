@@ -267,4 +267,64 @@ describe('performDeletion (per-batch delete + reclaim)', () => {
 
     expect(reclaimSource).not.toHaveBeenCalled();
   });
+
+  it('keeps deleting after a short batch until the find is empty', async () => {
+    // A server query_limit below BATCH makes every batch short.
+    scriptPages([[seg(0), seg(1)], [seg(2), seg(3)], [seg(4)]]);
+
+    const result = await performDeletion(flowDoc());
+
+    expect(result.deleted).toBe(5);
+    expect(segments.bulk).toHaveBeenCalledTimes(3);
+    expect(flows.destroy.mock.invocationCallOrder[0]).toBeGreaterThan(
+      segments.bulk.mock.invocationCallOrder[2]
+    );
+  });
+
+  it('constrains ts_start on a whole-flow delete so the find uses the flow index', async () => {
+    scriptPages([]);
+
+    await performDeletion(flowDoc());
+
+    expect(segments.find.mock.calls[0][0].selector).toEqual({
+      flow_id: 'flow-1',
+      ts_start: { $gt: null }
+    });
+  });
+
+  it('retries a rejected segment delete and counts it once', async () => {
+    scriptPages([[seg(0), seg(1)], [seg(1)]]);
+    segments.bulk
+      .mockResolvedValueOnce([
+        { id: 's0', ok: true },
+        { id: 's1', error: 'conflict' }
+      ])
+      .mockResolvedValueOnce([{ id: 's1', ok: true }]);
+
+    const result = await performDeletion(flowDoc());
+
+    expect(result).toEqual({ deleted: 2, deletedRange: '[0:0_2:0)' });
+    expect(flows.destroy).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails, keeping the flow, when every delete keeps being rejected', async () => {
+    let finds = 0;
+    segments.find.mockImplementation(
+      async (q: { selector: { object_id?: unknown } }) => {
+        if (q.selector.object_id) return { docs: [seg(0)] };
+        // Bounded, so that an unbounded loop fails the test instead of hanging.
+        return { docs: ++finds > 20 ? [] : [seg(0)] };
+      }
+    );
+    segments.bulk.mockResolvedValue([
+      { id: 's0', error: 'forbidden', reason: 'no' }
+    ]);
+
+    await expect(performDeletion(flowDoc())).rejects.toThrow(
+      'Failed to delete 1 segment(s), e.g. s0: forbidden (no)'
+    );
+    expect(segments.bulk).toHaveBeenCalledTimes(5);
+    expect(flows.destroy).not.toHaveBeenCalled();
+    expect(notify).not.toHaveBeenCalled();
+  });
 });

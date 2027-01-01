@@ -37,10 +37,16 @@ import {
   exclusiveEnd
 } from './timerange';
 
-// Segments deleted (and their objects reclaimed) per batch. A Mango find with
-// no explicit limit returns only CouchDB's default page, so the delete loops
-// until the selector matches nothing; an explicit limit keeps each batch bounded.
+// Segments deleted (and their objects reclaimed) per batch. CouchDB's
+// query_limit can cap a page below this, so a short page does not mean the last
+// one: the delete loops until the selector matches nothing.
 const BATCH = 1000;
+
+// Consecutive batches in which CouchDB rejects every delete before the request
+// fails. A rejected doc is returned by the next find, so the loop would
+// otherwise never end. More than one, because a conflict from a concurrent
+// delete clears on the next find.
+const MAX_STALLED_BATCHES = 5;
 
 // Build the segment selector for a delete request: always scoped to the flow,
 // narrowed by the request's timerange (containment: the segment must START at or
@@ -91,6 +97,7 @@ export const performDeletion = async (
   let deleted = 0;
   let firstStart: bigint | null = null;
   let lastEnd: bigint | null = null;
+  let stalled = 0;
 
   for (;;) {
     const batch = await withCouchRetry(() =>
@@ -103,7 +110,8 @@ export const performDeletion = async (
     if (batch.docs.length === 0) break;
 
     // 1) Delete this batch's segment docs.
-    await withCouchRetry(() =>
+    // A rejected delete does not throw; it comes back as an `error` row.
+    const results = await withCouchRetry(() =>
       segmentsClient.bulk({
         docs: batch.docs.map((d) => ({
           _id: d._id,
@@ -112,6 +120,10 @@ export const performDeletion = async (
         }))
       })
     );
+
+    const rejected = results.filter((r) => r.error);
+    const rejectedIds = new Set(rejected.map((r) => r.id));
+    const removed = batch.docs.filter((d) => !rejectedIds.has(d._id));
 
     invalidateLiveEdge(doc.flow_id);
 
@@ -122,6 +134,8 @@ export const performDeletion = async (
     const batchObjectIds: string[] = [];
     for (const d of batch.docs) {
       if (d.object_id) batchObjectIds.push(d.object_id);
+    }
+    for (const d of removed) {
       const start = BigInt(d.ts_start);
       const end = BigInt(d.ts_end);
       if (firstStart === null || start < firstStart) firstStart = start;
@@ -129,8 +143,14 @@ export const performDeletion = async (
     }
     await reclaimUnreferencedObjects(batchObjectIds);
 
-    deleted += batch.docs.length;
-    if (batch.docs.length < BATCH) break;
+    deleted += removed.length;
+    stalled = removed.length > 0 ? 0 : stalled + 1;
+    if (stalled === MAX_STALLED_BATCHES) {
+      const [first] = rejected;
+      throw new Error(
+        `Failed to delete ${rejected.length} segment(s), e.g. ${first.id}: ${first.error} (${first.reason})`
+      );
+    }
   }
 
   const deletedRange =
