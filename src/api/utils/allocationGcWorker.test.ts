@@ -299,6 +299,20 @@ describe('allocation GC worker', () => {
     expect(pending.ids.size).toBe(0);
   });
 
+  it('still sweeps when the pending deletes cannot be read', async () => {
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    pending.list.mockRejectedValue(new Error('pending_reclaims unavailable'));
+    allocations = new FakeAllocations([makeRecord()]);
+    const worker = await loadWorker();
+    await worker.__sweepOnce();
+
+    expect(allocations.docs.has('bucket/obj-1')).toBe(false);
+    expect(deleteS3).toHaveBeenCalledWith(['bucket/obj-1']);
+    expect(logSpy.mock.calls.flat().join('\n')).toContain(
+      'pending_reclaims unavailable'
+    );
+  });
+
   it('does not sweep when another instance holds an unexpired lease', async () => {
     const future = new Date(Date.now() + 60_000).toISOString();
     allocations = new FakeAllocations([

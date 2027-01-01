@@ -217,10 +217,19 @@ const sweepExpired = async (now: number): Promise<void> => {
   }
 };
 
-// One pass under the lease: retry earlier failed deletes, then sweep.
+// One pass under the lease: retry earlier failed deletes, then sweep. A failed
+// retry, such as an unreadable pending_reclaims, does not stop the sweep.
 const runPass = async (now: number): Promise<void> => {
   if (!(await acquireLease(now))) return;
-  await retryPendingReclaims();
+  try {
+    await retryPendingReclaims();
+  } catch (err) {
+    Logger.red(
+      `Allocation GC: retry of pending deletes failed: ${
+        err instanceof Error ? err.message : String(err)
+      }`
+    );
+  }
   await sweepExpired(now);
 };
 
