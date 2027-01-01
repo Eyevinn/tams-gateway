@@ -74,7 +74,10 @@ Optional variables: `PORT` (default `8000`), `AWS_REGION` (default
 (default `21600`, presigned segment-URL lifetime in seconds for HLS output),
 `S3_PUT_URL_TTL` (default `900`, presigned PUT-URL lifetime in seconds for storage
 allocated by `POST /flows/{id}/storage`; raise it for writers that may stay offline
-longer than 15 minutes before finishing an upload),
+longer than 15 minutes before finishing an upload; a whole number from `1` to
+`604800`. An empty, non-numeric or infinite value, or one below zero, means the
+default, and the gateway refuses to start on any other value, including `0` and
+`-0`),
 `LIVE_RECENCY_WINDOW` (default `30`, seconds within which the latest segment marks
 a flow live), `LIVE_WINDOW_SEC` (default `300`, span in seconds of the live
 HLS playlist DVR window ending at the live edge) and `WEBHOOK_TIMEOUT_MS` (default
