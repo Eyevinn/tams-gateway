@@ -6,6 +6,7 @@ import ErrorResponse from '../../utils/error-response';
 import Segment from '../../../db/schemas/segments/Segment';
 import { DBSegment } from '../../../db/schemas/segments/Segments';
 import createS3URL from '../../utils/createS3URL';
+import { stores } from '../../utils/stores';
 import {
   overlapBounds,
   formatTimeRange,
@@ -54,6 +55,8 @@ const opts = {
         reverse_order: { type: 'boolean', default: false },
         // Only return presigned (true) or non-presigned (false) get_urls.
         presigned: { type: 'boolean' },
+        // Add each get_url's storage_id.
+        verbose_storage: { type: 'boolean', default: false },
         // Opaque paging cursor (trait_resource_paged_key): the ts_start key of
         // the first segment of the requested page, as returned in a prior
         // response's X-Paging-NextKey / Link header. Every cursor the gateway
@@ -85,6 +88,7 @@ const ListSegmentsQueries = Type.Object({
   // discover the flow's latest segment cheaply with reverse_order=true&limit=1.
   reverse_order: Type.Optional(Type.Boolean()),
   presigned: Type.Optional(Type.Boolean()),
+  verbose_storage: Type.Optional(Type.Boolean()),
   page: Type.Optional(Type.String()),
   wait_ms: Type.Optional(Type.Integer()),
   newer_than: Type.Optional(Type.String())
@@ -105,6 +109,7 @@ const nextPageUrl = (
   if (query.presigned !== undefined) {
     params.set('presigned', String(query.presigned));
   }
+  if (query.verbose_storage) params.set('verbose_storage', 'true');
   params.set('page', nextKey);
   return `/flows/${id}/segments?${params.toString()}`;
 };
@@ -154,6 +159,7 @@ const listSegments: FastifyPluginCallback = (fastify, _, next) => {
       limit,
       reverse_order,
       presigned,
+      verbose_storage,
       page,
       wait_ms,
       newer_than
@@ -333,17 +339,25 @@ const listSegments: FastifyPluginCallback = (fastify, _, next) => {
           // when it was set, so a segment stored without it stays omitted (the
           // spec assumes 0:0 when absent).
           ...(doc.ts_offset !== undefined ? { ts_offset: doc.ts_offset } : {}),
-          // Every URL served is presigned, so presigned=false matches none and
-          // skips the signing.
+          // One per store, the default first. The gateway does not know which
+          // stores hold the object, so a client tries them in order. Every URL
+          // served is presigned, so presigned=false matches none.
           get_urls:
             presigned === false
               ? []
-              : [
-                  {
-                    url: await createS3URL('GET', doc.object_id),
-                    presigned: true
-                  }
-                ]
+              : await Promise.all(
+                  stores().map(async (store) => ({
+                    url: await createS3URL(
+                      'GET',
+                      doc.object_id,
+                      undefined,
+                      store
+                    ),
+                    presigned: true,
+                    // Storage metadata, which the spec leaves out unless asked.
+                    ...(verbose_storage ? { storage_id: store.id } : {})
+                  }))
+                )
         }))
       )
     );

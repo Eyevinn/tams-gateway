@@ -68,6 +68,16 @@ API_TOKEN=<API_TOKEN>
 `S3_BUCKET` must already exist; the gateway allocates object keys within it and
 never creates buckets.
 
+To use a second S3-compatible store beside the default one, set
+`S3_SECONDARY_ENDPOINT_URL`, `S3_SECONDARY_ACCESS_KEY_ID` and
+`S3_SECONDARY_SECRET_ACCESS_KEY` (and `S3_SECONDARY_REGION`, default `auto`). A
+bucket named `S3_BUCKET` must exist there too. Allocate in it by passing its
+`storage_id` (see `/service/storage-backends`) to `POST /flows/{id}/storage`.
+Segments list one `get_urls` entry per store, the default store first; an object
+may be in only one of them, so try them in order. Add `verbose_storage=true` to
+the segment listing to get each entry's `storage_id`. Deletes go to both. HLS
+output uses the default store only.
+
 Optional variables: `PORT` (default `8000`), `AWS_REGION` (default
 `eu-north-1`), `CORS_ORIGIN` (comma-separated allowlist), `LOG_LEVEL`,
 `ENABLE_UI` (default `true`, serves the inspector UI at `/ui`), `HLS_URL_TTL`
@@ -96,7 +106,9 @@ it is safe to run several gateway instances.
   `POST /flows/{id}/storage` but never registered as Flow Segments, so
   allocated-but-unregistered objects do not leak. It sweeps for allocation
   records older than the advertised `min_object_timeout` plus one sweep interval
-  and reclaims each object no surviving segment references. Tunables:
+  and reclaims each object no surviving segment references. Each sweep first
+  retries the objects a store failed to delete, whichever worker deleted them;
+  their ids are kept in the `pending_reclaims` database. Tunables:
   `ALLOCATION_GC_POLL_MS` (default `300000`, sweep interval) and
   `ALLOCATION_GC_LEASE_MS` (default equals the sweep interval, sweep lease
   duration).

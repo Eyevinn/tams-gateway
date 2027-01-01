@@ -4,6 +4,8 @@ import ErrorResponse from '../../utils/error-response';
 import { Storage } from '../../../db/schemas/storage/Storage';
 import { v4 as uuidv4 } from 'uuid';
 import createS3URL from '../../utils/createS3URL';
+import { stores } from '../../utils/stores';
+import httpError from '../../utils/http-error';
 import { resolveS3PutUrlTtlSec } from '../../../config';
 import { allocationsClient } from '../../../db/client';
 import { buildAllocation } from '../../../db/schemas/allocations/Allocation';
@@ -24,7 +26,13 @@ const PostStorageBody = Type.Object({
   // The spec sets no minimum; allow 0 (request no objects) to stay compatible.
   // `maximum` is a server-side DoS guard (see MAX_LIMIT), not a spec value.
   limit: Type.Optional(Type.Integer({ minimum: 0, maximum: MAX_LIMIT })),
-  content_type: Type.Optional(Type.String())
+  content_type: Type.Optional(Type.String()),
+  // The storage backend to allocate in (/service/storage-backends); the default
+  // store when absent or null. One schema with both types: a union would make
+  // AJV coerce null to "" or "" to null.
+  storage_id: Type.Optional(
+    Type.Unsafe<string | null>({ type: ['string', 'null'] })
+  )
 });
 
 const PostStorageReply = Storage;
@@ -69,6 +77,12 @@ const postStorage: FastifyPluginCallback = (fastify, _, next) => {
   }>('/flows/:id/storage', opts, async (request, reply) => {
     const { id } = request.params;
     const bucket = process.env.S3_BUCKET as string;
+    const storage_id = request.body.storage_id ?? undefined;
+    const store =
+      storage_id === undefined
+        ? stores()[0]
+        : stores().find((s) => s.id === storage_id);
+    if (!store) throw httpError(400, `Unknown storage_id "${storage_id}"`);
     const limit = request.body.limit ?? DEFAULT_LIMIT;
     const contentType = request.body.content_type ?? DEFAULT_CONTENT_TYPE;
 
@@ -80,9 +94,12 @@ const postStorage: FastifyPluginCallback = (fastify, _, next) => {
       media_objects.push({
         object_id,
         put_url: {
-          url: await createS3URL('PUT', object_id, {
-            expiresIn: resolveS3PutUrlTtlSec()
-          }),
+          url: await createS3URL(
+            'PUT',
+            object_id,
+            { expiresIn: resolveS3PutUrlTtlSec() },
+            store
+          ),
           'content-type': contentType
         }
       });

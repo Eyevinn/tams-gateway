@@ -140,8 +140,18 @@ const REQUIRED_ENV = [
   'AWS_SECRET_ACCESS_KEY'
 ];
 
+// The second object store (utils/stores.ts) is optional, but all or nothing.
+const SECONDARY_ENV = [
+  'S3_SECONDARY_ENDPOINT_URL',
+  'S3_SECONDARY_ACCESS_KEY_ID',
+  'S3_SECONDARY_SECRET_ACCESS_KEY'
+];
+
 export const loadConfig = (): Config => {
-  const missing = REQUIRED_ENV.filter((name) => !process.env[name]);
+  const secondary = SECONDARY_ENV.some((name) => process.env[name]);
+  const missing = [...REQUIRED_ENV, ...(secondary ? SECONDARY_ENV : [])].filter(
+    (name) => !process.env[name]
+  );
   if (missing.length > 0) {
     throw new Error(
       `Missing required environment variable(s): ${missing.join(', ')}`

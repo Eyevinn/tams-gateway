@@ -20,6 +20,7 @@ vi.mock('../../../db/client', () => ({
 
 import postStorage from './postStorage';
 import createS3URL from '../../utils/createS3URL';
+import { DEFAULT_STORE_ID, SECONDARY_STORE_ID } from '../../utils/stores';
 import { allocationsClient } from '../../../db/client';
 
 const allocBulk = (allocationsClient as unknown as { bulk: Mock }).bulk;
@@ -89,6 +90,52 @@ describe('postStorage', () => {
     await app.close();
   });
 
+  it('allocates in the store named by storage_id, with the configured PUT URL TTL', async () => {
+    vi.stubEnv('S3_SECONDARY_ENDPOINT_URL', 'https://second.example.com');
+    vi.stubEnv('S3_PUT_URL_TTL', '3600');
+    const app = build();
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/storage',
+      payload: { storage_id: SECONDARY_STORE_ID }
+    });
+    vi.unstubAllEnvs();
+    expect(res.statusCode).toBe(201);
+    const call = vi.mocked(createS3URL).mock.lastCall;
+    expect(call?.[2]).toEqual({ expiresIn: 3600 });
+    expect(call?.[3]?.endpoint).toBe('https://second.example.com');
+    await app.close();
+  });
+
+  it('treats a null storage_id as no choice', async () => {
+    const app = build();
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/storage',
+      payload: { storage_id: null }
+    });
+    expect(res.statusCode).toBe(201);
+    expect(vi.mocked(createS3URL).mock.lastCall?.[3]?.id).toBe(
+      DEFAULT_STORE_ID
+    );
+    await app.close();
+  });
+
+  it.each([SECONDARY_STORE_ID, '', ' '])(
+    'rejects storage_id "%s", which is not configured, and records no allocation',
+    async (storage_id) => {
+      const app = build();
+      const res = await app.inject({
+        method: 'POST',
+        url: '/flows/flow-1/storage',
+        payload: { storage_id }
+      });
+      expect(res.statusCode).toBe(400);
+      expect(allocBulk).not.toHaveBeenCalled();
+      await app.close();
+    }
+  );
+
   it('gives default (video/mp2t) object keys a .ts extension', async () => {
     const app = build();
     const res = await app.inject({
@@ -139,9 +186,14 @@ describe('postStorage', () => {
       payload: {}
     });
     expect(res.statusCode).toBe(201);
-    expect(createS3URL).toHaveBeenCalledWith('PUT', expect.any(String), {
-      expiresIn: 900
-    });
+    expect(createS3URL).toHaveBeenCalledWith(
+      'PUT',
+      expect.any(String),
+      {
+        expiresIn: 900
+      },
+      expect.anything()
+    );
     await app.close();
   });
 
@@ -154,9 +206,14 @@ describe('postStorage', () => {
       payload: {}
     });
     expect(res.statusCode).toBe(201);
-    expect(createS3URL).toHaveBeenCalledWith('PUT', expect.any(String), {
-      expiresIn: 3600
-    });
+    expect(createS3URL).toHaveBeenCalledWith(
+      'PUT',
+      expect.any(String),
+      {
+        expiresIn: 3600
+      },
+      expect.anything()
+    );
     await app.close();
   });
 

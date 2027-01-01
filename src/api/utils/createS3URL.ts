@@ -1,10 +1,9 @@
 import { S3RequestPresigner } from '@aws-sdk/s3-request-presigner';
 import { parseUrl } from '@smithy/url-parser';
 import { Hash } from '@smithy/hash-node';
-import { fromEnv } from '@aws-sdk/credential-providers';
 import { HttpRequest } from '@smithy/protocol-http';
 import { formatUrl } from '@aws-sdk/util-format-url';
-import { DEFAULT_AWS_REGION } from '../../config';
+import { stores, type Store } from './stores';
 
 export type S3Methods = 'GET' | 'PUT' | 'POST' | 'DELETE';
 
@@ -14,8 +13,7 @@ export type S3Methods = 'GET' | 'PUT' | 'POST' | 'DELETE';
 // virtual-hosted style "https://<bucket>.s3.<region>.amazonaws.com/<key>", so the
 // gateway works against AWS S3 without a custom endpoint, letting the region
 // determine where the request goes.
-const objectUrl = (objectId: string, region: string): string => {
-  const endpoint = process.env.S3_ENDPOINT_URL;
+const objectUrl = (objectId: string, { endpoint, region }: Store): string => {
   if (endpoint) {
     return `${endpoint}/${objectId}`;
   }
@@ -28,16 +26,22 @@ const objectUrl = (objectId: string, region: string): string => {
 // The presigner is reused across calls: constructing it (and resolving creds)
 // per call cost real time when presigning a whole HLS playlist's segments at
 // once. Region is fixed for the process lifetime, so a lazy singleton is safe.
-let presignerInstance: S3RequestPresigner | undefined;
-const getPresigner = (region: string): S3RequestPresigner => {
-  if (!presignerInstance) {
-    presignerInstance = new S3RequestPresigner({
-      credentials: fromEnv(),
+const presigners = new Map<string, S3RequestPresigner>();
+const getPresigner = ({
+  id,
+  region,
+  credentials
+}: Store): S3RequestPresigner => {
+  let presigner = presigners.get(id);
+  if (!presigner) {
+    presigner = new S3RequestPresigner({
+      credentials,
       region,
       sha256: Hash.bind(null, 'sha256')
     });
+    presigners.set(id, presigner);
   }
-  return presignerInstance;
+  return presigner;
 };
 
 // Create a presigned S3 URL for an object. The same object_id resolves to a PUT
@@ -53,12 +57,12 @@ const getPresigner = (region: string): S3RequestPresigner => {
 const createS3URL = async (
   method: S3Methods,
   key?: string,
-  options?: { expiresIn?: number; signingDate?: Date }
+  options?: { expiresIn?: number; signingDate?: Date },
+  store: Store = stores()[0]
 ): Promise<string> => {
-  const region = process.env.AWS_REGION || DEFAULT_AWS_REGION;
-  const url = parseUrl(objectUrl(key ?? '', region));
+  const url = parseUrl(objectUrl(key ?? '', store));
 
-  const presigner = getPresigner(region);
+  const presigner = getPresigner(store);
 
   const presignOpts: { expiresIn?: number; signingDate?: Date } = {};
   if (options?.expiresIn !== undefined)

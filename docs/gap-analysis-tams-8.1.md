@@ -83,8 +83,8 @@ Verified against `src/api/api.ts` and `spec/interop-baseline.json`.
 ### Minor within implemented endpoints
 
 - `GET /flows/{id}/segments` omits some spec query params (`object_id`,
-  `accept_get_urls`, `accept_storage_ids`, `verbose_storage`,
-  `include_object_timerange`) and the `get_urls` items omit `label`.
+  `accept_get_urls`, `accept_storage_ids`, `include_object_timerange`) and the
+  `get_urls` items omit `label`. `verbose_storage` adds only `storage_id`.
 - The segment object omits `last_duration`, `key_frame_count`.
 
 ## 4. HLS output assessment
