@@ -29,23 +29,41 @@ const parseObjectId = (
   };
 };
 
-// How long a store may take to accept a connection, and to finish answering a
-// request, retries included. The workers that delete do one thing at a time, so
-// without a limit a store that goes silent would stop every later delete.
+// How long a store may take to accept a connection, and to start its answer.
+// Each attempt has its own limits. The workers that delete do one thing at a
+// time, so without a limit a store that goes silent would stop every later
+// delete.
 const CONNECTION_TIMEOUT_MS = 5_000;
 const REQUEST_TIMEOUT_MS = 30_000;
+const MAX_ATTEMPTS = 2;
+
+// A failure can carry an empty message: a refused connection to a host with
+// several addresses is an AggregateError with only a code.
+const describeError = (err: unknown): string => {
+  if (!(err instanceof Error)) return String(err) || 'unknown error';
+  const { code } = err as Error & { code?: string };
+  return err.message || code || err.name || 'unknown error';
+};
 
 // Build one client per call. Mirrors createS3URL: same S3_ENDPOINT_URL, same
 // env credentials, same region default. forcePathStyle keeps it working against
 // S3-compatible endpoints (e.g. MinIO) where the bucket is in the path, which is
 // how object_id (`<bucket>/<key>`) is already addressed elsewhere.
-const buildClient = ({ endpoint, region, credentials }: Store): S3Client =>
+const buildClient = (
+  { endpoint, region, credentials }: Store,
+  requestTimeout: number
+): S3Client =>
   new S3Client({
     endpoint,
     region,
     credentials,
     forcePathStyle: true,
-    requestHandler: { connectionTimeout: CONNECTION_TIMEOUT_MS }
+    maxAttempts: MAX_ATTEMPTS,
+    requestHandler: {
+      connectionTimeout: CONNECTION_TIMEOUT_MS,
+      requestTimeout,
+      throwOnRequestTimeout: true
+    }
   });
 
 // Permanently delete the given media objects from the object store. Objects are
@@ -83,13 +101,18 @@ const deleteFromStore = async (
     return result;
   }
 
-  const client = buildClient(store);
+  const client = buildClient(store, requestTimeout);
   try {
     for (const [bucket, keyToObjectId] of byBucket) {
       const objects: ObjectIdentifier[] = [...keyToObjectId.keys()].map(
         (Key) => ({ Key })
       );
 
+      // The client's request timeout ends when the headers arrive, so this limit
+      // on the whole call is what ends an answer that stops partway. It gives
+      // each attempt its own request timeout, less the wait before a retry.
+      const callTimeout = requestTimeout * MAX_ATTEMPTS;
+      const abortSignal = AbortSignal.timeout(callTimeout);
       let response: DeleteObjectsCommandOutput;
       try {
         response = await client.send(
@@ -97,12 +120,14 @@ const deleteFromStore = async (
             Bucket: bucket,
             Delete: { Objects: objects, Quiet: false }
           }),
-          // Not the client's own request timeout: that ends when the answer's
-          // headers arrive, and the store can stall after them.
-          { abortSignal: AbortSignal.timeout(requestTimeout) }
+          { abortSignal }
         );
       } catch (err) {
-        const message = `store ${store.id}: ${err instanceof Error ? err.message : String(err)}`;
+        // The SDK reports an abort as "Request aborted", whatever its reason.
+        const reason = abortSignal.aborted
+          ? `timed out after ${callTimeout} ms`
+          : describeError(err);
+        const message = `store ${store.id}: ${reason}`;
         for (const object_id of keyToObjectId.values()) {
           result.errors.push({ object_id, message });
         }
@@ -121,7 +146,7 @@ const deleteFromStore = async (
         const objectId = error.Key ? keyToObjectId.get(error.Key) : undefined;
         result.errors.push({
           object_id: objectId ?? `${bucket}/${error.Key ?? ''}`,
-          message: error.Message ?? error.Code ?? 'unknown delete error'
+          message: error.Message || error.Code || 'unknown delete error'
         });
       }
     }
