@@ -912,6 +912,42 @@ describe('postSegments allocation guard (#126)', () => {
     await app.close();
   });
 
+  // A removed record means the object may have been deleted from the store, so
+  // the window does not vouch for it. A surviving registration still does.
+  it.each([
+    ['rejects', 'no segment references it', [], 400],
+    ['accepts', 'a segment references it', [{ key: ['bucket/obj-1'] }], 201]
+  ])(
+    '%s an object with a removed record inside the window when %s',
+    async (_verb, _when, rows, status) => {
+      allocClient.fetch.mockImplementation(async ({ keys }) => ({
+        total_rows: 1,
+        offset: 0,
+        rows: keys.map((key: string) => ({
+          id: key,
+          key,
+          value: { rev: '2-gone', deleted: true },
+          doc: null
+        }))
+      }));
+      mockClient.view.mockResolvedValue({ rows });
+      allocClient.get.mockResolvedValue({
+        _id: 'cutover',
+        created_at: Date.now() - 1000
+      });
+
+      const app = buildApp(postSegments);
+      const res = await app.inject({
+        method: 'POST',
+        url: '/flows/flow-1/segments',
+        payload: SEGMENT
+      });
+
+      expect(res.statusCode).toBe(status);
+      await app.close();
+    }
+  );
+
   it('rejects a record-less, never-registered object past the cutover window', async () => {
     allocClient.fetch.mockImplementation(async ({ keys }) =>
       allocFetchResponse(keys)

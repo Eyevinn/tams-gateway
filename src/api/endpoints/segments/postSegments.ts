@@ -198,14 +198,19 @@ const runAllocationGuard = async (
   const fetched = await withCouchRetry(() =>
     allocationsClient.fetch({ keys: objectIds })
   );
+  // Objects whose record was removed: registered once, or garbage collected.
+  const removed = new Set<string>();
   const recordByObject = new Map<string, { flow_id: string; rev: string }>();
   for (const row of fetched.rows) {
     // fetch rows are a union of found rows ({ id, doc }) and not_found rows
-    // ({ key, error }); keep only rows that carry an allocation doc.
+    // ({ key, error }). A removed record is a found row with value.deleted and
+    // no doc.
     const r = row as {
       id?: string;
+      value?: { deleted?: boolean };
       doc?: { flow_id?: string; _rev?: string };
     };
+    if (r.id && r.value?.deleted) removed.add(r.id);
     if (r.id && r.doc?.flow_id && r.doc._rev) {
       recordByObject.set(r.id, { flow_id: r.doc.flow_id, rev: r.doc._rev });
     }
@@ -235,13 +240,15 @@ const runAllocationGuard = async (
 
   // Objects with neither a record nor an existing registration. Accept them only
   // inside the post-upgrade cutover window, so objects allocated just before the
-  // allocations database existed still register; reject them after it. No HEAD
-  // fallback. A missing marker fails closed (reject).
+  // allocations database existed still register; reject them after it. One whose
+  // record was removed was allocated since then and may be gone from the store,
+  // so it is rejected inside the window too. No HEAD fallback. A missing marker
+  // fails closed (reject).
   const createdAt = await cutoverCreatedAt();
   const withinCutover =
     createdAt !== undefined && Date.now() < createdAt + graceMs();
   for (const objectId of unknown) {
-    if (withinCutover) {
+    if (withinCutover && !removed.has(objectId)) {
       Logger.yellow(
         `Accepting segment for object ${objectId} in flow ${flowId}: no ` +
           'allocation record, within the post-upgrade cutover window'

@@ -220,7 +220,8 @@ was allocated, or one already registered as a segment in another flow (allowed
 cross-flow reuse); the allocation record is removed when the object is
 registered. Objects allocated just before an upgrade to this behaviour have no
 record, so for a short cutover window after the `allocations` database is first
-created a record-less, never-registered object is still accepted.
+created a record-less, never-registered object is still accepted. An object
+whose record has been removed is not accepted this way.
 
 `GET /flows/{id}/segments` is paged: pass `limit` to cap the page size, and follow
 the `Link: <...>; rel="next"` response header (or pass the `X-Paging-NextKey` value
